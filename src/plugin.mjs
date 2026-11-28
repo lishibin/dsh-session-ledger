@@ -1,4 +1,5 @@
 import Schema from '@deepseek-ai/schemastery'
+import { resolveConfirmationSecret } from './confirmation-secret.mjs'
 import { extractSessionEventText } from '@deepseek-ai/dsh-session-query'
 import { createSessionLedger } from './session-ledger.mjs'
 import { createSessionLedgerConfirmationService } from './confirmation.mjs'
@@ -10,7 +11,7 @@ export const name = 'dsh-session-ledger'
 export const inject = ['sessionQuery', 'storageDomain', 'userQuestions']
 
 export const Config = Schema.object({
-  confirmationSecret: Schema.string().required(),
+  confirmationSecret: Schema.string(),
   candidateTtlMs: Schema.number().default(24 * 60 * 60 * 1_000),
 })
 
@@ -27,7 +28,7 @@ export async function apply(ctx, config) {
   const ledger = createSessionLedger({
     store,
     sessionQuery,
-    confirmationSecret: config.confirmationSecret,
+    confirmationSecret: resolveConfirmationSecret(config.confirmationSecret),
     candidateTtlMs: config.candidateTtlMs,
   })
   const confirmation = createSessionLedgerConfirmationService({ ledger, userQuestions: ctx.userQuestions })
