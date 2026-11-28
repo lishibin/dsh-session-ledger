@@ -4,6 +4,17 @@ DeepSeek Harness 的可追溯会话证据与用户确认式长期记忆插件设
 
 设计文档：[`docs/design/session-ledger.md`](docs/design/session-ledger.md)
 
+## 安装与启动
+
+```bash
+dsh plugin --profile web add github:lishibin/dsh-session-ledger
+dsh web
+```
+
+无需预先配置密钥。未设置 `DSH_SESSION_LEDGER_SECRET` 时，每次插件激活会生成独立的 256 位随机确认密钥；重启后待确认令牌失效，需要重新展示并确认候选，已保存的长期记忆保持不变。需要确认令牌跨重启有效时，可通过该环境变量配置自己的稳定随机密钥；不要将密钥提交到仓库。
+
+`npm run smoke:host` 使用临时 `DSH_HOME` 和真实 Web profile，验证无密钥配置时账本服务注册、HTTP 200 和重启。需要 PATH 中存在 DSH CLI，不会改动日常 profile。
+
 第一版复用 Harness 的 `ctx.sessionQuery` 与 `ctx.storageDomain`，不重复实现会话全文索引。
 
 M1 账本核心、真实 Harness 适配器、Domain 重启恢复测试和 Host smoke 已完成。运行 `npm test` 验证核心与真实 Domain 恢复行为。

@@ -20,3 +20,16 @@ jobs:
       - run: npm test
       - run: npm run bench:generate
       - run: npm run check
+
+  host-smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: npm install --global @deepseek-ai/dsh@0.2.2-rc.5 pnpm@10.28.0
+      - run: npm run smoke:host
+        timeout-minutes: 5
