@@ -30,6 +30,6 @@ jobs:
           node-version: 24
           cache: npm
       - run: npm ci
-      - run: npm install --global @deepseek-ai/dsh@0.2.2-rc.5
+      - run: npm install --global @deepseek-ai/dsh@0.2.2-rc.5 pnpm@10.28.0
       - run: npm run smoke:host
         timeout-minutes: 5
