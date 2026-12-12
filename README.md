@@ -2,11 +2,20 @@
 
 在 DeepSeek Harness 中找回历史对话。你可以核对出处、编辑内容，再决定是否保存为当前工作区的长期记忆。插件不会自动把记忆加入模型上下文。
 
-## 试用 M6 记忆账本
+## 安装或升级到 0.2.0
 
-Web 面板目前在本地开发分支中。已发布的 npm `0.1.0` 提供 Host 服务，尚未包含这个入口。
+在已安装 DSH CLI 的环境中，将插件添加到 Web 配置。如果该配置已在运行，升级后重新启动它。
 
-已安装 DSH CLI 时，在本分支的仓库根目录运行以下命令。演示使用独立的临时配置，结束后清理演示数据。
+```bash
+dsh plugin --profile web add dsh-session-ledger@0.2.0
+dsh web
+```
+
+打开侧栏的 **记忆账本**（Session Ledger），选择工作区后搜索你记得的一段话。入口也可能收在 **更多** 中。升级自 `0.1.0` 时，请继续使用原来的 Web 配置和工作区，保留已保存的记忆与来源。
+
+## 用示例会话试用
+
+在仓库根目录运行以下命令。演示使用独立的临时配置，结束后清理演示数据。
 
 ```bash
 npm run demo:web
@@ -21,14 +30,16 @@ npm run demo:web
 
 参见 [M6 试用说明与浏览器测试](docs/release/m6.md) 和 [设计文档](docs/design/session-ledger.md)。
 
-## 从默认分支安装
+## 从源码安装与配置
+
+开发时也可以直接安装 GitHub 默认分支。
 
 ```bash
 dsh plugin --profile web add github:lishibin/dsh-session-ledger
 dsh web
 ```
 
-无需预先配置密钥。未设置 `DSH_SESSION_LEDGER_SECRET` 时，每次插件激活会生成独立的 256 位随机确认密钥；重启后待确认令牌失效，需要重新展示并确认候选，已保存的长期记忆保持不变。需要确认令牌跨重启有效时，可通过该环境变量配置自己的稳定随机密钥；不要将密钥提交到仓库。
+无需预先配置密钥。未设置 `DSH_SESSION_LEDGER_SECRET` 时，每次插件激活会生成独立的 256 位随机确认密钥。Host 集成可以通过该环境变量配置稳定的随机密钥，请勿将密钥提交到仓库。Web 预览在重启后始终需要重新确认，已保存的长期记忆保持不变。
 
 `npm run smoke:host` 使用临时 `DSH_HOME` 和真实 Web profile，验证无密钥配置时账本服务注册、HTTP 200 和重启。需要 PATH 中存在 DSH CLI，不会改动日常 profile。
 
@@ -42,4 +53,4 @@ M5 已补齐来源二次验证、确认凭证防重放和记忆生命周期状�
 
 `src/plugin.mjs` 打开 `session_ledger` domain，提供 `ctx.sessionLedger` 与 `ctx.sessionLedgerConfirmation`。Web 端只提交工作区 ID，Host 通过 `workspaceRegistry` 解析规范路径。账本沿用 `SessionHeader.cwd` 作为存储范围，旧数据无需迁移。Web 的预览和确认编号只在当前 Host 进程内有效。
 
-发布说明见 [`docs/release/0.1.0.md`](docs/release/0.1.0.md)，基准结果见 [`docs/release/m4-benchmark.md`](docs/release/m4-benchmark.md)，社区 Discussion 草稿见 [`docs/community/discussion-draft.md`](docs/community/discussion-draft.md)。
+参见 [0.2.0 发布说明](docs/release/0.2.0.md)、[0.1.0 发布说明](docs/release/0.1.0.md) 和 [M4 参考基准](docs/release/m4-benchmark.md)。
