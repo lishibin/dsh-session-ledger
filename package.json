@@ -1,7 +1,7 @@
 {
   "name": "dsh-session-ledger",
   "version": "0.1.0",
-  "description": "Design and benchmarks for a provenance-aware DeepSeek Harness memory plugin",
+  "description": "Search DeepSeek Harness sessions and review, save and manage memories with source references.",
   "license": "MIT",
   "keywords": [
     "deepseek-harness",
@@ -19,6 +19,12 @@
   "homepage": "https://github.com/lishibin/dsh-session-ledger#readme",
   "type": "module",
   "main": "src/plugin.mjs",
+  "exports": {
+    ".": "./src/plugin.mjs",
+    "./client": "./src/client.js",
+    "./src/*": "./src/*",
+    "./package.json": "./package.json"
+  },
   "files": [
     "src",
     "cordis.patch.yml",
@@ -27,6 +33,15 @@
     "scripts"
   ],
   "dsh": {
+    "client": {
+      "platform": "web",
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-layout",
+        "@deepseek-ai/dsh-client-ui-sidebar",
+        "@deepseek-ai/dsh-client-ui-workspace",
+        "@deepseek-ai/dsh-api-workspace-controller"
+      ]
+    },
     "bundle": {
       "patch": "./cordis.patch.yml"
     }
@@ -65,7 +80,9 @@
     "bench:append": "node bench/append-fixture.mjs",
     "check": "node bench/check-fixture.mjs",
     "test": "node --test",
-    "smoke:host": "node scripts/host-smoke.mjs"
+    "demo:web": "node scripts/demo-web.mjs",
+    "smoke:host": "node scripts/host-smoke.mjs",
+    "smoke:web": "node scripts/host-smoke.mjs --browser"
   },
   "devDependencies": {
     "@deepseek-ai/cordis": "4.0.1-rc.1",

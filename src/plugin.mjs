@@ -6,6 +6,7 @@ import { createSessionLedgerConfirmationService } from './confirmation.mjs'
 import { sessionLedgerDomainSpec } from './domain-spec.mjs'
 import { createStorageDomainAdapter } from './storage-domain-adapter.mjs'
 import { createHarnessSessionQueryAdapter } from './session-query-adapter.mjs'
+import { registerWeb } from './web-routes.mjs'
 
 export const name = 'dsh-session-ledger'
 export const inject = ['sessionQuery', 'storageDomain', 'userQuestions']
@@ -34,6 +35,7 @@ export async function apply(ctx, config) {
   const confirmation = createSessionLedgerConfirmationService({ ledger, userQuestions: ctx.userQuestions })
   ctx.provide('sessionLedger', ledger)
   ctx.provide('sessionLedgerConfirmation', confirmation)
+  ctx.inject(['webServer', 'connection', 'workspaceRegistry', 'sessionQuery'], web => registerWeb(web, ledger))
   ctx.effect(() => async () => {
     await domain.close()
   })

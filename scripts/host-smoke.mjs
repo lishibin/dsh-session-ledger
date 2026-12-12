@@ -1,28 +1,16 @@
 import assert from 'node:assert/strict'
-import { mkdtemp, writeFile, readFile, rm } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
-import { resolve, join } from 'node:path'
-import { spawn, spawnSync } from 'node:child_process'
-import { fileURLToPath, pathToFileURL } from 'node:url'
+import { writeFile, readFile, rm } from 'node:fs/promises'
+import { join } from 'node:path'
+import { spawn } from 'node:child_process'
+import { pathToFileURL } from 'node:url'
 import { setTimeout as delay } from 'node:timers/promises'
+import { seedPatch, withWebProfile } from './web-profile.mjs'
 
-const dsh = process.env.DSH_BIN ?? 'dsh'
-const packageRoot = resolve(fileURLToPath(new URL('..', import.meta.url)))
-const home = await mkdtemp(join(tmpdir(), 'dsh-ledger-smoke-'))
-const env = { ...process.env, DSH_HOME: home, DSH_TELEMETRY_MODE: 'DISABLED' }
-delete env.DSH_SESSION_LEDGER_SECRET
-const resultPath = join(home, 'probe.json')
-const probePath = join(home, 'probe.mjs')
-const patchPath = join(home, 'probe.yml')
+const web = process.argv.includes('--browser') ? await import('./web-smoke.mjs') : undefined
 
-function run(args) {
-  const result = spawnSync(dsh, args, { env, encoding: 'utf8', timeout: 120_000 })
-  if (result.error) throw result.error
-  assert.equal(result.status, 0, `dsh ${args.join(' ')} failed: ${result.stderr}`)
-}
-
-async function boot() {
-  const child = spawn(dsh, ['web', '--patch', patchPath, '--no-open', '--port', '0'], { env, stdio: ['ignore', 'pipe', 'pipe'] })
+async function boot({ home, dsh, args, env }, restart) {
+  const resultPath = join(home, 'probe.json')
+  const child = spawn(dsh, args, { env, stdio: ['ignore', 'pipe', 'pipe'] })
   let output = ''
   let spawnError
   child.on('error', (error) => { spawnError = error })
@@ -37,9 +25,20 @@ async function boot() {
       let probe
       try { probe = JSON.parse(await readFile(resultPath, 'utf8')) } catch {}
       if (match && probe) {
+        if (web && !restart && !(await readFile(join(home, 'seeded'), 'utf8').catch(() => ''))) {
+          await delay(250)
+          continue
+        }
         assert.equal(probe.storage, 'ready')
         assert.equal(probe.confirmation, true)
         assert.equal(probe.memories, 0)
+        const api = new URL('/dsh-session-ledger/api', match[1])
+        const anon = await fetch(api, { signal: AbortSignal.timeout(5000) })
+        assert.ok([401, 403].includes(anon.status), 'Panel requires authenticated browser access')
+        if (web) {
+          await web.exercise(match[1], restart)
+          return
+        }
         const login = await fetch(match[1], { redirect: 'manual', signal: AbortSignal.timeout(5000) })
         const cookie = login.headers.get('set-cookie')?.split(';')[0]
         const response = await fetch(new URL('/', match[1]), {
@@ -47,6 +46,12 @@ async function boot() {
         })
         assert.equal(response.status, 200)
         await response.arrayBuffer()
+        const workspaces = await fetch(api, {
+          method: 'POST', headers: { cookie, 'Content-Type': 'application/json', 'X-Session-Ledger': '1' },
+          body: JSON.stringify({ action: 'workspaces' }), signal: AbortSignal.timeout(5000),
+        })
+        assert.equal(workspaces.status, 200)
+        assert.ok(Array.isArray((await workspaces.json()).items))
         return
       }
       await delay(250)
@@ -54,7 +59,7 @@ async function boot() {
     throw new Error('Host or ledger services did not become ready within 60 seconds')
   } catch (error) {
     // Do not print the web authentication URL from the captured startup log.
-    throw new Error(`${error.message}\n${output.replace(/token=[^\s]+/g, 'token=[REDACTED]')}`)
+    throw new Error((error.message + '\n' + output.slice(-3000)).replace(/token=[^\s]+/g, 'token=[REDACTED]'))
   } finally {
     child.kill('SIGTERM')
     const force = setTimeout(() => child.kill('SIGKILL'), 5000)
@@ -63,7 +68,9 @@ async function boot() {
   }
 }
 
-try {
+await withWebProfile(async profile => {
+  const probePath = join(profile.home, 'probe.mjs')
+  const resultPath = join(profile.home, 'probe.json')
   await writeFile(probePath, `
 import { writeFile } from 'node:fs/promises'
 export const name = 'ledger-smoke-probe'
@@ -78,14 +85,11 @@ export async function apply(ctx) {
   }))
 }
 `)
-  await writeFile(patchPath, `- insert:\n    - id: ledger-smoke-probe\n      name: ${JSON.stringify(pathToFileURL(probePath).href)}\n`)
-  run(['--version'])
-  run(['web', '--dump-config'])
-  run(['plugin', '--profile', 'web', 'add', packageRoot])
-  await boot()
+  const base = `- insert:\n    - id: ledger-smoke-probe\n      name: ${JSON.stringify(pathToFileURL(probePath).href)}\n`
+  await profile.patch(base + (web ? seedPatch : ''))
+  await boot(profile, false)
   await rm(resultPath)
-  await boot()
+  if (web) await profile.patch(base + web.indexPatch)
+  await boot(profile, true)
   console.log('Host smoke passed: fresh isolated Web profile, no configured secret, ledger services active, HTTP 200, restart successful.')
-} finally {
-  await rm(home, { recursive: true, force: true })
-}
+}, process.env.LEDGER_SMOKE_PACKAGE || undefined)

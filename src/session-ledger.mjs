@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { LedgerError } from './errors.mjs'
 import { canonicalEvidence, evidenceHash, hmacSha256, safeEqual, sha256 } from './hash.mjs'
-import { limitText, redactSensitiveText } from './redact.mjs'
+import { evidenceExcerpt, limitText, redactSensitiveText } from './redact.mjs'
 import { transitionCandidate, transitionMemory } from './state-machine.mjs'
 
 const candidateTable = 'candidates'
@@ -60,7 +60,7 @@ function assertWorkspace(workspaceId) {
 }
 
 export class SessionLedger {
-  #promotionLocks = new Map()
+  #locks = new Map()
 
   constructor({ store, sessionQuery, confirmationSecret, now = Date.now, candidateTtlMs = defaultCandidateTtlMs }) {
     if (!store || typeof store.get !== 'function' || typeof store.put !== 'function') {
@@ -90,13 +90,17 @@ export class SessionLedger {
     else await this.store.put('audit', entry.id, entry)
   }
 
-  async searchEvidence({ workspaceId, query, limit = 20 }) {
+  async searchEvidence({ workspaceId, query, limit = 20, cursor, messagesOnly = false }) {
     assertWorkspace(workspaceId)
     assertNonEmpty(query, 'query')
     if (!Number.isInteger(limit) || limit < 1 || limit > 100) {
       throw new LedgerError('invalid_input', 'limit must be an integer between 1 and 100')
     }
-    const response = await this.sessionQuery.searchSessions({ query, limit, workspaceId })
+    const response = await this.sessionQuery.searchSessions({
+      query, limit, workspaceId,
+      ...(cursor !== undefined ? { cursor } : {}),
+      ...(messagesOnly ? { messagesOnly } : {}),
+    })
     const evidence = []
     for (const rawHit of asArray(response)) {
       const hit = normalizeHit(rawHit, workspaceId)
@@ -106,6 +110,7 @@ export class SessionLedger {
         throw new LedgerError('source_unavailable', `event ${hit.sessionId}:${hit.eventSeq} could not be read`, { hit })
       }
       const event = normalizeEvent(rawEvent, hit)
+      if (messagesOnly && !['user/message', 'assistant/message'].includes(rawEvent.eventType)) continue
       if (
         event.workspaceId !== workspaceId
         || event.sessionId !== hit.sessionId
@@ -121,12 +126,16 @@ export class SessionLedger {
         eventTime: event.eventTime,
         sourceKind: 'session-event',
         ...(event.sourceGeneration ? { sourceGeneration: event.sourceGeneration } : {}),
-        snippet: limitText(event.text),
+        snippet: evidenceExcerpt(event.text, query),
         contentHash,
       })
       if (evidence.length >= limit) break
     }
-    return { query, workspaceId, items: evidence }
+    return {
+      query, workspaceId, items: evidence,
+      ...(response?.nextCursor !== undefined ? { nextCursor: response.nextCursor } : {}),
+      ...(response?.coverage ? { coverage: response.coverage } : {}),
+    }
   }
 
   async #getCandidate(candidateId) {
@@ -162,7 +171,7 @@ export class SessionLedger {
       eventTime: item.eventTime,
       sourceKind: item.sourceKind ?? 'session-event',
       ...(item.sourceGeneration ? { sourceGeneration: item.sourceGeneration } : {}),
-      snippet: redactSensitiveText(limitText(item.snippet)),
+      snippet: limitText(redactSensitiveText(item.snippet ?? '')),
       contentHash: item.contentHash,
     }))
     for (const item of safeEvidence) {
@@ -173,6 +182,7 @@ export class SessionLedger {
         throw new LedgerError('invalid_input', 'each evidence item needs sessionId, eventSeq and contentHash')
       }
     }
+    await this.#verifyEvidence({ workspaceId, evidence: safeEvidence })
     const createdAt = nowIso(this.now)
     const candidate = {
       id: randomUUID(),
@@ -333,18 +343,22 @@ export class SessionLedger {
     return structuredClone(memory)
   }
 
-  async promote(candidateId, token, options = {}) {
-    const previous = this.#promotionLocks.get(candidateId) ?? Promise.resolve()
+  async #serialize(key, operation) {
+    const previous = this.#locks.get(key) ?? Promise.resolve()
     let release
     const current = new Promise((resolve) => { release = resolve })
-    this.#promotionLocks.set(candidateId, current)
+    this.#locks.set(key, current)
     try {
       await previous
-      return await this.#promote(candidateId, token, options)
+      return await operation()
     } finally {
       release()
-      if (this.#promotionLocks.get(candidateId) === current) this.#promotionLocks.delete(candidateId)
+      if (this.#locks.get(key) === current) this.#locks.delete(key)
     }
+  }
+
+  async promote(candidateId, token, options = {}) {
+    return this.#serialize(candidateId, () => this.#promote(candidateId, token, options))
   }
 
   async dismiss(candidateId) {
@@ -370,9 +384,20 @@ export class SessionLedger {
     )).map((record) => structuredClone(record))
   }
 
-  async revoke(memoryId) {
+  async #getMemory(memoryId, workspaceId) {
     const memory = await this.store.get(memoryTable, memoryId)
-    if (!memory) throw new LedgerError('not_found', `memory ${memoryId} was not found`, { memoryId })
+    if (!memory || (workspaceId !== undefined && memory.workspaceId !== workspaceId)) {
+      throw new LedgerError('not_found', 'Memory was not found', { memoryId })
+    }
+    return memory
+  }
+
+  async revoke(memoryId, { workspaceId } = {}) {
+    return this.#serialize(memoryId, () => this.#revoke(memoryId, workspaceId))
+  }
+
+  async #revoke(memoryId, workspaceId) {
+    const memory = await this.#getMemory(memoryId, workspaceId)
     if (memory.status === 'deleted') throw new LedgerError('invalid_state', 'deleted memory cannot be revoked')
     if (memory.status === 'revoked') return memory
     const updated = {
@@ -385,9 +410,12 @@ export class SessionLedger {
     return structuredClone(updated)
   }
 
-  async delete(memoryId) {
-    const memory = await this.store.get(memoryTable, memoryId)
-    if (!memory) throw new LedgerError('not_found', `memory ${memoryId} was not found`, { memoryId })
+  async delete(memoryId, { workspaceId } = {}) {
+    return this.#serialize(memoryId, () => this.#delete(memoryId, workspaceId))
+  }
+
+  async #delete(memoryId, workspaceId) {
+    const memory = await this.#getMemory(memoryId, workspaceId)
     if (memory.status === 'deleted') return memory
     const updated = {
       ...transitionMemory(memory, 'deleted'),

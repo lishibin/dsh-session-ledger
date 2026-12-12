@@ -14,8 +14,12 @@ npm ci
 npm test
 npm run bench:generate
 npm run check
+npm run bench:append
 npm run bench:m4
 ```
+
+For Web changes, run `npm run smoke:host` and `npm run smoke:web` with the
+[isolated Web test setup](docs/release/m6.md). Test with synthetic sessions only.
 
 Do not commit real session data, secrets, confirmation tokens, generated
 benchmark fixtures, or `bench/results` output. New durable fields need a schema

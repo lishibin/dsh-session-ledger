@@ -1,7 +1,7 @@
 import { execFileSync } from 'node:child_process'
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join, resolve } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
 
 const root = await mkdtemp(join(tmpdir(), 'dsh-session-ledger-m4-'))
 const index = join(root, 'reference-index.json')
@@ -33,6 +33,7 @@ try {
     searchesAfterAppend: incremental.searches,
     note: 'Reference token-index baseline only; validate the same fixture through ctx.sessionQuery for provider measurements.',
   }
+  await mkdir(dirname(output), { recursive: true })
   await writeFile(output, `${JSON.stringify(result, null, 2)}\n`, 'utf8')
   console.log(JSON.stringify(result, null, 2))
 } finally {

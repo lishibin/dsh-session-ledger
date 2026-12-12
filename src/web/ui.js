@@ -1,0 +1,365 @@
+import { locale, t } from './strings.js'
+
+const $ = selector => document.querySelector(selector)
+const workspace = $('#workspace')
+const search = $('#search')
+const query = $('#query')
+const content = $('#content')
+const dialog = $('dialog')
+const footer = $('footer')
+const icons = {
+  book: 'M5 19V6a3 3 0 0 1 3-3h11v18H7a2 2 0 1 1 0-4h12M11 3v8l2.5-1.8L16 11V3',
+  folder: 'M3 7V5a1 1 0 0 1 1-1h5l3 3h8a1 1 0 0 1 1 1v2M3 7v12a1 1 0 0 0 1 1h15l3-10H6L3 20',
+  down: 'm6 9 6 6 6-6',
+  bookmark: 'M6 4a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v17l-6-4-6 4z',
+  chat: 'M21 11a9 8 0 0 1-9 8 10 10 0 0 1-4-.7L3 20l1.3-4.6A9 8 0 1 1 21 11ZM8 10h8m-8 4h4',
+  search: 'M17.5 10.5a7 7 0 1 1-14 0 7 7 0 1 1 14 0Zm-2 5 5 5',
+  refresh: 'M20 10a8 8 0 1 0-.5 6M20 4v6h-6',
+  check: 'm4 12 5 5L20 6',
+}
+
+function icon(name) {
+  const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg')
+  svg.setAttribute('viewBox', '0 0 24 24')
+  svg.setAttribute('aria-hidden', 'true')
+  const path = document.createElementNS(svg.namespaceURI, 'path')
+  path.setAttribute('d', icons[name])
+  svg.append(path)
+  return svg
+}
+
+// Always render history, titles and user input as plain text.
+function el(tag, cls = '', ...children) {
+  const node = document.createElement(tag)
+  if (cls) node.className = cls
+  node.append(...children)
+  return node
+}
+
+function button(label, action, cls = '', glyph) {
+  const node = el('button', cls, ...(glyph ? [icon(glyph), label] : [label]))
+  node.type = 'button'
+  node.addEventListener('click', action)
+  return node
+}
+
+function option(id, text) {
+  const node = el('option', '', text)
+  node.value = id
+  return node
+}
+
+function status(target, text, isError = false) {
+  const node = $(target)
+  node.classList.toggle('error', isError)
+  node.hidden = !text
+  node.replaceChildren(...(text ? [text] : []))
+}
+
+function errorText(error, writing = false) {
+  switch (error.code) {
+    case 'workspace_missing': case 'invalid_input': case 'unauthorized': return t[error.code]
+    case 'expired_reference': case 'candidate_expired': case 'invalid_confirmation': case 'stale_search': return t.expired
+    case 'workspace_forbidden': case 'evidence_changed': case 'source_unavailable': return t.changed
+    case 'invalid_state': case 'not_found': return t.outdated
+    default: return writing ? t.uncertain : t.unavailable
+  }
+}
+
+async function request(action, data = {}) {
+  const payload = action === 'workspaces' ? { action } : { action, workspace: workspace.value, ...data }
+  const response = await fetch('./api', {
+    method: 'POST', credentials: 'same-origin', redirect: 'error',
+    headers: { 'Content-Type': 'application/json', 'X-Session-Ledger': '1' },
+    body: JSON.stringify(payload), signal: AbortSignal.timeout(30000),
+  })
+  const body = await response.json()
+  if (!response.ok) throw Object.assign(new Error(), { code: body.error })
+  return body
+}
+
+function empty(glyph, heading, hint, action) {
+  const node = el('div', 'empty', el('div', 'badge', icon(glyph)), el('h2', '', heading))
+  if (hint) node.append(el('p', '', hint))
+  if (action) node.append(action)
+  return node
+}
+
+const time = new Intl.DateTimeFormat(locale, { dateStyle: 'medium', timeStyle: 'short' })
+function date(value) {
+  const timestamp = Date.parse(value)
+  return Number.isFinite(timestamp) ? time.format(timestamp) : ''
+}
+
+function reference(source) {
+  return el('div', 'ref', el('bdi', '', source.sessionId), ' · ', t.event(source.eventSeq), ' · ', date(source.eventTime))
+}
+
+function openSession(source) {
+  return button(t.open, () => {
+    const unhandled = document.dispatchEvent(new CustomEvent('ledger-open', {
+      cancelable: true, detail: { workspace: workspace.value, sessionId: source.sessionId },
+    }))
+    if (unhandled) status('#notice', t.missingSession, true)
+  }, 'open')
+}
+
+function quote(source, canOpen = false) {
+  const row = el('div', 'row', reference(source))
+  if (canOpen) row.append(openSession(source))
+  return el('blockquote', '', el('p', '', source.snippet), row)
+}
+
+let view = 'sessions'
+let generation = 0
+let results
+let filter = 'all'
+
+function display() {
+  generation++
+  status('#notice')
+  search.hidden = view !== 'sessions' || !workspace.value
+  for (const key of ['sessions', 'memories']) {
+    $('#' + key).setAttribute('aria-pressed', String(key === view))
+    $('#' + key).disabled = !workspace.value
+  }
+  if (!workspace.value) {
+    content.replaceChildren(empty('folder', t.noWorkspaces, t.createWorkspace, button(t.refresh, init)))
+  } else if (view === 'memories') {
+    loadMemories()
+  } else if (results) {
+    renderResults()
+  } else {
+    content.replaceChildren(empty('search', t.start, t.tip))
+  }
+}
+
+function switchTo(next) {
+  view = next
+  display()
+  if (view === 'sessions') query.focus()
+}
+
+async function load(action, data, render) {
+  const current = ++generation
+  content.replaceChildren(el('p', 'loading', t.loading))
+  try {
+    const response = await request(action, data)
+    if (current === generation) render(response)
+  } catch (error) {
+    if (current !== generation) return
+    const retry = button(t.refresh, error.code === 'workspace_missing' ? init : () => load(action, data, render))
+    content.replaceChildren(empty('refresh', errorText(error), '', retry))
+  }
+}
+
+function runSearch(next) {
+  const term = next ? results.query : query.value.trim()
+  if (!term) return query.focus()
+  status('#notice')
+  if (!next) results = undefined
+  const previous = results?.items ?? []
+  load(next ? 'more' : 'search', next ? { page: next } : { query: term }, page => {
+    results = { ...page, query: term, items: previous.concat(page.items) }
+    renderResults()
+  })
+}
+
+function excerpt(text) {
+  const node = el('p', 'excerpt')
+  const term = results.query.replace(/\s+/g, ' ')
+  const at = text.toLowerCase().indexOf(term.toLowerCase())
+  if (at < 0) node.textContent = text
+  else node.append(text.slice(0, at), el('mark', '', text.slice(at, at + term.length)), text.slice(at + term.length))
+  return node
+}
+
+function renderResults() {
+  const { items, next, coverage } = results
+  const info = coverage ? t.scan(coverage.scanned, coverage.total) : t.indexed
+  content.replaceChildren(el('div', 'summary', el('strong', '', t.results(items.length)), el('span', '', info)))
+  if (!items.length) content.append(empty('search', next ? t.noMore : t.empty, next ? '' : t.tryAgain))
+  for (const item of items) {
+    const heading = el('h2', '', icon('chat'), el('bdi', '', item.title || item.sessionId))
+    const action = button(t.draft, () => draft(item), 'tinted', 'bookmark')
+    const controls = el('div', 'source-actions', openSession(item), action)
+    content.append(el('article', '', heading, excerpt(item.snippet), el('div', 'row', reference(item), controls)))
+  }
+  if (next) content.append(button(coverage ? t.older : t.more, () => runSearch(next), 'more'))
+}
+
+function loadMemories() {
+  load('memories', {}, ({ items }) => {
+    const controls = el('div', 'filters')
+    function renderList() {
+      controls.replaceChildren()
+      for (const key of ['all', 'active', 'revoked']) {
+        const choice = button(t[key], () => {
+          filter = key
+          renderList()
+          controls.querySelector('[aria-pressed=true]').focus()
+        })
+        choice.setAttribute('aria-pressed', String(filter === key))
+        controls.append(choice)
+      }
+      controls.append(button(t.refresh, display, 'refresh', 'refresh'))
+      content.replaceChildren(controls)
+      const visible = items.filter(m => filter === 'all' || m.status === filter)
+      if (!items.length) {
+        content.append(empty('bookmark', t.noMemories, t.noMemoriesTip, button(t.goSearch, () => switchTo('sessions'))))
+      } else if (!visible.length) {
+        content.append(empty('bookmark', t.noneFiltered))
+      }
+      for (const memory of visible) {
+        const meta = el('div', 'meta', el('span', memory.status, t[memory.status]),
+          el('strong', '', t[memory.kind]), el('time', '', date(memory.createdAt)))
+        const details = el('details', '', el('summary', '', t.viewSource), ...memory.sources.map(source => quote(source, true)))
+        const actions = el('div', 'actions')
+        if (memory.status === 'active') actions.append(button(t.revoke, () => manage(memory, 'revoke')))
+        actions.append(button(t.delete, () => manage(memory, 'delete'), 'danger'))
+        content.append(el('article', '', meta, el('p', 'text', memory.text), details, actions))
+      }
+    }
+    renderList()
+  })
+}
+
+// Native modal dialogs keep the workspace picker and other actions inert until
+// the decision is complete. Escape and Cancel take the same dismissal path.
+let cancelDialog
+let busy = false
+dialog.addEventListener('close', () => {
+  if (dialog.open) return
+  $('#dialogBody').replaceChildren()
+  footer.replaceChildren()
+  status('#problem')
+  cancelDialog = undefined
+})
+dialog.addEventListener('cancel', event => {
+  event.preventDefault()
+  if (!busy) cancelDialog()
+})
+
+function modal(heading, children, primary, act, cancel = () => dialog.close(), destructive = false) {
+  status('#problem')
+  const h = el('h2', '', heading)
+  h.id = 'heading'
+  const scope = el('div', 'scope', icon('folder'), workspace.selectedOptions[0].textContent)
+  $('#dialogBody').replaceChildren(h, scope, ...children)
+  footer.replaceChildren(button(t.cancel, cancel), button(primary, act, destructive ? 'destructive' : 'primary'))
+  cancelDialog = cancel
+  if (!dialog.open) dialog.showModal()
+  dialog.scrollTop = 0
+  footer.firstChild.focus()
+}
+
+async function submit(operation, onSuccess, writing = false) {
+  if (busy) return
+  busy = true
+  const controls = dialog.querySelectorAll('button, textarea, select')
+  controls.forEach(item => { item.disabled = true })
+  try {
+    const response = await operation()
+    onSuccess(response)
+  } catch (error) {
+    status('#problem', errorText(error, writing), true)
+    // Never repeat a potentially completed write after a lost response.
+    cancelDialog = () => dialog.close()
+    footer.replaceChildren(button(t.close, cancelDialog))
+    footer.firstChild.focus()
+  } finally {
+    busy = false
+    controls.forEach(item => { item.disabled = false })
+  }
+}
+
+function draft(item) {
+  const text = el('textarea')
+  text.value = item.snippet
+  text.required = true
+  text.maxLength = 2000
+  const kind = el('select')
+  for (const name of ['decision', 'preference', 'project-fact', 'workflow-rule', 'other']) {
+    kind.append(option(name, t[name]))
+  }
+  modal(t.draftTitle, [
+    el('label', 'field', t.content, text), el('label', 'field', t.category, kind),
+    el('h3', '', t.source), quote(item), el('p', 'hint', t.previewNote),
+  ], t.preview, () => {
+    if (!text.value.trim()) {
+      status('#problem', t.invalid_input, true)
+      return text.focus()
+    }
+    submit(() => request('preview', { source: item.source, text: text.value, kind: kind.value }), review)
+  })
+  text.focus()
+}
+
+function review(candidate) {
+  const { review } = candidate
+  const cancel = () => submit(() => request('dismiss', { review }), () => {
+    dialog.close()
+    status('#notice', t.dismissed)
+  })
+  modal(t.reviewTitle, [
+    el('h3', '', t[candidate.kind]), el('p', 'text', candidate.text),
+    el('h3', '', t.source), ...candidate.sources.map(source => quote(source)), el('p', 'hint', t.confirmNote),
+  ], t.confirm, () => submit(() => request('confirm', { review }), () => {
+    dialog.close()
+    filter = 'all'
+    switchTo('memories')
+    status('#notice', t.saved)
+  }, true), cancel)
+}
+
+function manage(memory, action) {
+  const deleting = action === 'delete'
+  modal(deleting ? t.deleteTitle : t.revokeTitle, [
+    el('p', 'text', memory.text), el('p', 'hint', deleting ? t.deleteNote : t.revokeNote),
+  ], deleting ? t.confirmDelete : t.confirmRevoke, () => {
+    submit(() => request(action, { memoryId: memory.id }), () => {
+      dialog.close()
+      loadMemories()
+      status('#notice', deleting ? t.deletedNotice : t.revokedNotice)
+    }, true)
+  }, undefined, true)
+}
+
+function resetScope() {
+  results = undefined
+  query.value = ''
+  filter = 'all'
+  display()
+}
+
+function init() {
+  load('workspaces', {}, ({ items }) => {
+    const counts = new Map()
+    for (const { title } of items) counts.set(title, (counts.get(title) || 0) + 1)
+    workspace.replaceChildren(...items.map(({ id, title }) => {
+      const label = !title || counts.get(title) > 1 ? (title || t.workspace) + ' · ' + id.slice(0, 8) : title
+      return option(id, label)
+    }))
+    workspace.disabled = !items.length
+    query.disabled = !items.length
+    search.querySelector('button').disabled = !items.length
+    resetScope()
+  })
+}
+
+document.title = t.title
+document.documentElement.lang = locale
+document.querySelectorAll('[data-label]').forEach(node => { node.textContent = t[node.dataset.label] })
+document.querySelectorAll('[data-icon]').forEach(node => node.append(icon(node.dataset.icon)))
+query.placeholder = t.placeholder
+query.setAttribute('aria-label', t.placeholder)
+workspace.setAttribute('aria-label', t.workspace)
+workspace.addEventListener('change', resetScope)
+search.addEventListener('submit', event => {
+  event.preventDefault()
+  runSearch()
+})
+for (const tab of ['sessions', 'memories']) {
+  $('#' + tab).addEventListener('click', () => switchTo(tab))
+}
+init()
