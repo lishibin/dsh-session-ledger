@@ -16,5 +16,16 @@ export function redactSensitiveText(input) {
 
 export function limitText(input, maxCodePoints = 600) {
   const text = String(input ?? '').replace(/\s+/g, ' ').trim()
-  return [...text].slice(0, maxCodePoints).join('')
+  return [...text.slice(0, maxCodePoints * 2)].slice(0, maxCodePoints).join('')
+}
+
+// Scrub before truncation so a long credential cannot straddle the cut.
+export function evidenceExcerpt(input, query, limit = 600) {
+  const text = redactSensitiveText(input).replace(/\s+/g, ' ').trim()
+  if (text.length <= limit) return text
+  const match = text.toLowerCase().indexOf(query.replace(/\s+/g, ' ').trim().toLowerCase())
+  let start = match > limit / 2 ? Math.max(0, match - 160) : 0
+  if (start && /[\uDC00-\uDFFF]/.test(text[start])) start--
+  const clipped = limitText(text.slice(start, start + limit * 2), limit - 2)
+  return (start ? '…' : '') + clipped + (start + clipped.length < text.length ? '…' : '')
 }

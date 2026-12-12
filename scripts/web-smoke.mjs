@@ -1,0 +1,154 @@
+import assert from 'node:assert/strict'
+import { createRequire } from 'node:module'
+import { mkdir } from 'node:fs/promises'
+import { join } from 'node:path'
+
+const { chromium } = createRequire(import.meta.url)(process.env.DSH_PLAYWRIGHT_PATH || 'playwright')
+const captures = process.env.LEDGER_SCREENSHOTS
+export const indexPatch = "- id: session-query-sqlite\n  config:\n    path: ':memory:'\n    openAt: first-search\n"
+
+async function snapshot(page, name) {
+  if (!captures) return
+  await mkdir(captures, { recursive: true })
+  await page.screenshot({ path: join(captures, name + '.png'), animations: 'disabled' })
+}
+
+async function openPanel(page, url) {
+  await page.goto(url, { waitUntil: 'domcontentloaded' })
+  const consent = page.getByRole('button', { name: /^(继续|Continue|我已了解|我知道了)$/ }).first()
+  await consent.click({ timeout: 6000 }).catch(() => {})
+  await page.getByText(/^(插件|Plugins)$/).first().waitFor({ timeout: 18000 })
+  // The optional account prompt can appear after the sidebar becomes visible.
+  const prompt = page.getByRole('button', { name: /API Key/i }).first()
+  if (await prompt.waitFor({ timeout: 4500 }).then(() => true, () => false)) {
+    await page.keyboard.press('Escape')
+    await prompt.waitFor({ state: 'hidden' })
+  }
+  const entry = page.getByText(/^(记忆账本|Session Ledger)$/).first()
+  if (!(await entry.isVisible())) await page.getByText(/^(更多|More)$/).first().click()
+  await entry.click()
+  return page.frameLocator('iframe[title="记忆账本"], iframe[title="Session Ledger"]')
+}
+
+export async function exercise(url, restart) {
+  const browser = await chromium.launch({ headless: true, executablePath: process.env.DSH_CHROME_PATH || undefined })
+  const page = await browser.newPage({
+    locale: restart ? 'en-US' : 'zh-CN', viewport: { width: 1280, height: 820 }, colorScheme: restart ? 'dark' : 'light',
+  })
+  const errors = []
+  page.setDefaultTimeout(12000)
+  page.on('pageerror', error => errors.push(error.message))
+  page.on('response', res => {
+    if (res.url().includes('/dsh-session-ledger/') && res.status() >= 400) errors.push('Ledger HTTP ' + res.status())
+  })
+  let stage = 'opening the sidebar'
+  try {
+    const panel = await openPanel(page, url)
+    const select = panel.locator('#workspace')
+    const click = selector => panel.locator(selector).click()
+    const visible = selector => panel.locator(selector).first().waitFor({ state: 'visible' })
+    const memory = 'Keep the previous Atlas image for 48 hours.'
+    stage = 'workspace selection'
+    await select.selectOption({ label: 'Atlas' })
+    await visible('.empty')
+    await snapshot(page, restart ? 'restart' : 'home')
+    if (!restart) {
+      stage = 'empty results'
+      await panel.locator('#query').fill('no-such-message')
+      await click('#search button')
+      await visible('.summary')
+      assert.equal(await panel.locator('article').count(), 0)
+    }
+    stage = 'search'
+    await panel.locator('#query').fill('deployments')
+    await click('#search button')
+    await visible('article')
+    const results = await panel.locator('#content').innerText()
+    assert.match(results, /Atlas release checklist/)
+    assert.match(results, /atlas-release/)
+    assert.doesNotMatch(results, /Boreal/i)
+    if (restart) {
+      assert.match(results, /Most relevant first|按相关度排序/)
+    } else {
+      assert.match(results, /未启用全文索引|Full-text index off/)
+    }
+    await snapshot(page, restart ? 'indexed' : 'results')
+    if (!restart) {
+      stage = 'narrow panel layout'
+      const frame = page.locator('iframe[title="记忆账本"], iframe[title="Session Ledger"]')
+      await frame.evaluate(node => { node.style.width = '360px' })
+      assert.equal(await panel.locator('html').evaluate(html => html.scrollWidth <= html.clientWidth), true)
+      await snapshot(page, 'narrow')
+      await frame.evaluate(node => { node.style.width = '100%' })
+      stage = 'canceling a preview'
+      await click('.tinted')
+      await click('footer .primary')
+      await visible('dialog .text')
+      await page.keyboard.press('Escape')
+      await panel.locator('dialog').waitFor({ state: 'hidden' })
+      await click('#memories')
+      await visible('.filters')
+      assert.equal(await panel.locator('article').count(), 0)
+      await click('#sessions')
+      stage = 'saving an edited draft'
+      await click('.tinted')
+      await panel.locator('textarea').fill(memory)
+      await panel.locator('dialog select').selectOption('workflow-rule')
+      await click('footer .primary')
+      await visible('dialog .text')
+      assert.equal(await panel.locator('dialog .text').innerText(), memory)
+      await snapshot(page, 'review')
+      await click('footer .primary')
+    } else {
+      stage = 'recovering memory'
+      await click('#memories')
+    }
+    await visible('article .active')
+    assert.equal(await panel.locator('article .text').innerText(), memory)
+    await click('summary')
+    assert.match(await panel.locator('article blockquote').innerText(), /atlas-release/)
+    await panel.locator('dialog blockquote').waitFor({ state: 'detached' })
+    await snapshot(page, restart ? 'restored' : 'saved')
+    stage = 'checking workspace isolation'
+    await select.selectOption({ label: 'Boreal' })
+    await visible('.filters')
+    assert.equal(await panel.locator('article').count(), 0)
+    await select.selectOption({ label: 'Atlas' })
+    await visible('article .active')
+    if (!restart) {
+      stage = 'opening the original conversation'
+      await click('summary')
+      await click('article .open')
+      await page.getByText(/For Atlas deployments, keep the previous image/).first().waitFor()
+      await snapshot(page, 'original')
+    } else {
+      stage = 'revoking'
+      await click('.actions button:first-child')
+      await click('footer button:first-child')
+      await visible('article .active')
+      await click('.actions button:first-child')
+      await click('footer .destructive')
+      await visible('article .revoked')
+      await snapshot(page, 'revoked')
+      stage = 'deleting'
+      await click('button.danger')
+      await page.keyboard.press('Escape')
+      await visible('article .revoked')
+      await click('button.danger')
+      await click('footer .destructive')
+      await visible('.empty')
+      await click('.refresh')
+      await visible('.filters')
+      assert.equal(await panel.locator('article').count(), 0)
+    }
+    assert.ok(!errors.some(message => message.startsWith('Ledger HTTP ')), 'Ledger route failed')
+    console.log(restart ? 'Web restart passed: index search, restored source, revoke and delete.'
+      : 'Web first boot passed: scoped scan, cancel, explicit save, isolation and original session navigation.')
+  } catch (error) {
+    await snapshot(page, 'failed').catch(() => {})
+    const frames = await Promise.all(page.frames().map(frame => frame.locator('body').innerText({ timeout: 1500 }).catch(() => '')))
+    throw new Error([stage, error.message, ...errors.slice(-3), ...frames.map(s => s.slice(0, 460))].join('\n'))
+  } finally {
+    await browser.close()
+  }
+}

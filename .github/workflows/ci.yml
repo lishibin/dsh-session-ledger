@@ -33,3 +33,17 @@ jobs:
       - run: npm install --global @deepseek-ai/dsh@0.2.2-rc.5 pnpm@10.28.0
       - run: npm run smoke:host
         timeout-minutes: 5
+      - name: Exercise the packed plugin in Harness Web
+        timeout-minutes: 8
+        run: |
+          browser_dir="$RUNNER_TEMP/ledger-browser"
+          npm install --prefix "$browser_dir" --no-audit --no-fund --ignore-scripts playwright@1.66.0
+          export DSH_PLAYWRIGHT_PATH="$browser_dir/node_modules/playwright"
+          if command -v google-chrome >/dev/null; then
+            DSH_CHROME_PATH="$(command -v google-chrome)"
+            export DSH_CHROME_PATH
+          else
+            "$browser_dir/node_modules/.bin/playwright" install --with-deps --only-shell chromium
+          fi
+          archive="$(npm pack --silent --pack-destination "$RUNNER_TEMP")"
+          LEDGER_SMOKE_PACKAGE="$RUNNER_TEMP/$archive" npm run smoke:web

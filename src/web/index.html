@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Session Ledger</title>
+  <link rel="stylesheet" href="./ui.css">
+  <script type="module" src="./ui.js"></script>
+</head>
+<body>
+  <main>
+    <header>
+      <h1><span data-icon="book" class="logo"></span><span data-label="title"></span></h1>
+      <label class="workspace">
+        <span data-icon="folder"></span>
+        <select id="workspace" disabled></select>
+        <span data-icon="down"></span>
+      </label>
+    </header>
+    <nav>
+      <button id="sessions" aria-pressed="true"><span data-icon="chat"></span><span data-label="sessions"></span></button>
+      <button id="memories" aria-pressed="false"><span data-icon="bookmark"></span><span data-label="memories"></span></button>
+    </nav>
+    <div id="notice" role="status" hidden></div>
+    <form id="search" role="search">
+      <span data-icon="search"></span>
+      <input type="search" required maxlength="200" autocomplete="off" id="query" disabled>
+      <button class="primary" data-label="search" disabled></button>
+    </form>
+    <section id="content" aria-live="polite"></section>
+  </main>
+  <dialog aria-labelledby="heading">
+    <div id="dialogBody"></div>
+    <div id="problem" role="alert" hidden></div>
+    <footer></footer>
+  </dialog>
+</body>
+</html>

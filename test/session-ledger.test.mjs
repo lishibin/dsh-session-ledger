@@ -165,13 +165,16 @@ test('candidate evidence cannot cross workspaces and secrets are redacted', asyn
     }),
     (error) => error instanceof LedgerError && error.code === 'workspace_forbidden',
   )
+  const { items: evidence } = await ledger.searchEvidence({ workspaceId: 'workspace-a', query: 'rollback' })
+  await assert.rejects(ledger.createCandidate({
+    workspaceId: 'workspace-a', proposedText: 'Stale draft',
+    evidence: [{ ...evidence[0], contentHash: sha256('x') }],
+  }), { code: 'evidence_changed' })
+  assert.equal((await ledger.store.list('candidates')).length, 0)
   const candidate = await ledger.createCandidate({
     workspaceId: 'workspace-a',
     proposedText: 'password=super-secret keep this rule',
-    evidence: [{
-      workspaceId: 'workspace-a', sessionId: 'session-a', eventSeq: 1,
-      eventTime: '2026-01-01T00:00:00.000Z', contentHash: sha256('x'), snippet: 'x',
-    }],
+    evidence,
   })
   assert.match(candidate.proposedText, /\[REDACTED_SECRET\]/)
 })
