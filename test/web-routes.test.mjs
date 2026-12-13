@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
 import { Readable } from 'node:stream'
 import { test } from 'node:test'
 import { LedgerError } from '../src/errors.mjs'
-import { createWebHandler } from '../src/web-routes.mjs'
+import { createWebHandler, registerWeb } from '../src/web-routes.mjs'
 
 const browserPeer = {}
 const auth = { peer: browserPeer }
@@ -10,9 +11,9 @@ const defaults = { 'content-type': 'application/json', 'x-session-ledger': '1' }
 
 async function call({
   admission = auth, headers = defaults, method = 'POST', file = 'api',
-  body = '{}', dispatch = () => ({ ok: true }),
+  body = '{}', dispatch = () => ({ ok: true }), routed = [],
+  handler = createWebHandler({ browserPeer, admit: () => admission }, dispatch),
 } = {}) {
-  const handler = createWebHandler({ browserPeer, admit: () => admission }, dispatch)
   const req = Object.assign(Readable.from([Buffer.from(body)]), { headers, method, url: '/dsh-session-ledger/' + file })
   const res = {
     headers: {},
@@ -20,7 +21,7 @@ async function call({
     writeHead(status, values) { this.status = status; Object.assign(this.headers, values) },
     end(bytes) { this.body = bytes?.toString() },
   }
-  await handler(req, res)
+  await handler(req, res, ...routed)
   return res
 }
 
@@ -35,6 +36,142 @@ test('only an authenticated browser owner can access routes or assets', async ()
     assert.ok([401, 403].includes(asset.status))
   }
   assert.equal(calls, 0)
+})
+
+test('a disposed legacy browser Peer cannot issue commands', async () => {
+  const peer = { signal: AbortSignal.abort() }
+  const handler = createWebHandler({ browserPeer: peer, admit: () => ({ peer }) }, () => assert.fail('unexpected dispatch'))
+  assert.equal((await call({ handler })).status, 403)
+})
+
+// Only the protocol prefix is relevant. Admission is stubbed at the route boundary.
+function wireCookie(provider = 'auth', audience = 'ledger.test:3081', version = 1) {
+  const key = createHash('sha256').update(audience).digest('base64url')
+  return 'dsh-' + provider + '-' + key + '=v' + version + '.fixture'
+}
+
+function routedFixture(deviceHub, protocol = 'http:') {
+  let route, recordPage
+  let admissions = 0
+  let reads = 0
+  registerWeb({
+    webServer: { protocol, register(value) { route = value } },
+    connection: { admit() { admissions++; throw new Error('Unexpected legacy authentication') } },
+    workspaceRegistry: { list() { reads++; return [] } },
+    on(name, callback) {
+      assert.equal(name, 'webserver/index-inject')
+      recordPage = peer => callback([], peer)
+    },
+    get(key) { assert.equal(key, 'deviceHub'); return deviceHub },
+    effect: setup => setup(),
+  }, {})
+  assert.equal(route.auth, 'required')
+  return {
+    recordPage,
+    removeHub() { deviceHub = undefined },
+    async check(peer, status, cookie = wireCookie()) {
+      const before = reads
+      const request = { handler: route.handler, routed: [peer], headers: { ...defaults, host: 'ledger.test:3081', cookie } }
+      const res = await call({ ...request, body: '{"action":"workspaces"}' })
+      assert.equal(res.status, status)
+      assert.equal(reads, before + Number(status === 200))
+      for (const method of ['GET', 'HEAD']) {
+        const asset = await call({ ...request, method, file: 'ui.js' })
+        assert.equal(asset.status, status)
+      }
+      assert.equal(admissions, 0)
+    },
+  }
+}
+
+function routePeer(kind = 'owner') {
+  return { id: 'shared-test-id', principal: { kind }, signal: new AbortController().signal, interactions: 'answer' }
+}
+
+test('routed requests require a live owner that rendered the Host page when Device Hub is absent', async () => {
+  const { recordPage, check } = routedFixture()
+  const owner = routePeer()
+  const guest = routePeer('guest')
+  await check(undefined, 403)
+  await check(null, 403)
+  await check(owner, 403)
+  recordPage(owner)
+  recordPage(guest)
+  await check(owner, 200)
+  await check(owner, 403, '')
+  await check(owner, 403, wireCookie('auth', 'another.test'))
+  await check(owner, 200, wireCookie('remote', 'http://ledger.test:3081'))
+  await check(owner, 403, wireCookie('remote', 'https://ledger.test:3081'))
+  await check(routePeer(), 403)
+  await check(guest, 403)
+  owner.signal = AbortSignal.abort()
+  await check(owner, 403)
+})
+
+test('rendering a page cannot turn an interactive API session into a browser session', async () => {
+  const { recordPage, check } = routedFixture()
+  const owner = routePeer()
+  recordPage(owner)
+  const api = wireCookie('auth', 'ledger.test:3081', 2)
+  await check(owner, 403, api)
+  await check(owner, 403, wireCookie('auth', 'ledger.test:3081', 9))
+  await check(owner, 403, wireCookie() + '; ' + api)
+  await check(owner, 403, api + '; ' + wireCookie('remote', 'http://ledger.test:3081'))
+  await check(owner, 200, wireCookie('auth', 'ledger.test:3082', 2) + '; ' + wireCookie())
+  owner.interactions = 'none'
+  await check(owner, 403)
+})
+
+test('TLS browser sessions use the HTTPS audience of the actual listener', async () => {
+  const { recordPage, check } = routedFixture(undefined, 'https:')
+  const owner = routePeer()
+  recordPage(owner)
+  await check(owner, 403)
+  await check(owner, 200, wireCookie('auth', 'https://ledger.test:3081'))
+  await check(owner, 200, wireCookie('remote', 'https://ledger.test:3081'))
+})
+
+test('Device Hub verifies the current routed owner even if requests change Peers', async () => {
+  const bindings = new Map()
+  const { recordPage, check, removeHub } = routedFixture({ lookup: peer => bindings.get(peer) })
+  const owner = routePeer()
+  const replacement = routePeer()
+  const guest = routePeer('guest')
+  const device = { id: 'test-browser' }
+  bindings.set(owner, device)
+  bindings.set(guest, device)
+  recordPage(owner)
+  await check(owner, 200)
+  await check(owner, 200, wireCookie('remote', 'http://ledger.test:3081', 2))
+  await check(owner, 200, wireCookie('remote', 'http://ledger.test:3081', 3))
+  await check(owner, 403, wireCookie('auth', 'ledger.test:3081', 2))
+  await check(owner, 403, wireCookie('remote', 'http://ledger.test:3081', 4))
+  await check(owner, 403, '')
+  await check(guest, 403)
+  await check(replacement, 403)
+  bindings.delete(owner)
+  bindings.set(replacement, device)
+  await check(owner, 403)
+  await check(replacement, 200)
+  replacement.signal = AbortSignal.abort()
+  await check(replacement, 403)
+  removeHub()
+  await check(owner, 403)
+})
+
+test('a device unbound while reading a command cannot reach the ledger', async () => {
+  let lookups = 0
+  const { check } = routedFixture({ lookup: () => ++lookups === 1 ? { id: 'browser' } : undefined })
+  await check(routePeer(), 403)
+  assert.ok(lookups >= 2)
+})
+
+test('unknown listener protocols and incomplete device bindings deny access', async () => {
+  const owner = routePeer()
+  for (const fixture of [routedFixture(undefined, 'unknown:'), routedFixture({}), routedFixture({ lookup: () => ({}) })]) {
+    fixture.recordPage(owner)
+    await fixture.check(owner, 403)
+  }
 })
 
 test('only bounded JSON POSTs with the panel header reach the service', async () => {

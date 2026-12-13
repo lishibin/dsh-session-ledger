@@ -2,22 +2,25 @@
 
 在 DeepSeek Harness 中找回历史对话。你可以核对出处、编辑内容，再决定是否保存为当前工作区的长期记忆。插件不会自动把记忆加入模型上下文。
 
-## 安装或升级到 0.2.0
+## 安装或升级
 
 在已安装 DSH CLI 的环境中，将插件添加到 Web 配置。如果该配置已在运行，升级后重新启动它。
 
 ```bash
-dsh plugin --profile web add dsh-session-ledger@0.2.0
+dsh plugin --profile web add dsh-session-ledger@latest
 dsh web
 ```
 
-打开侧栏的 **记忆账本**（Session Ledger），选择工作区后搜索你记得的一段话。入口也可能收在 **更多** 中。升级自 `0.1.0` 时，请继续使用原来的 Web 配置和工作区，保留已保存的记忆与来源。
+打开侧栏的 **记忆账本**（Session Ledger），选择工作区后搜索你记得的一段话。入口也可能收在 **更多** 中。升级时请继续使用原来的 Web 配置和工作区，保留已保存的记忆与来源。
+
+如果预览版 DSH 的侧栏能看到入口，打开时却返回 HTTP 500，请参阅 [0.2.1 兼容性说明](docs/release/0.2.1.md)。使用 npm 上的 `0.2.0` 时，建议搭配 DSH `0.2.2-rc.5`。
 
 ## 用示例会话试用
 
 在仓库根目录运行以下命令。演示使用独立的临时配置，结束后清理演示数据。
 
 ```bash
+npm ci
 npm run demo:web
 ```
 

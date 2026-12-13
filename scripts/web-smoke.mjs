@@ -18,12 +18,11 @@ async function openPanel(page, url) {
   const consent = page.getByRole('button', { name: /^(继续|Continue|我已了解|我知道了)$/ }).first()
   await consent.click({ timeout: 6000 }).catch(() => {})
   await page.getByText(/^(插件|Plugins)$/).first().waitFor({ timeout: 18000 })
-  // The optional account prompt can appear after the sidebar becomes visible.
+  // The optional account prompt can arrive even after the panel has opened.
   const prompt = page.getByRole('button', { name: /API Key/i }).first()
-  if (await prompt.waitFor({ timeout: 4500 }).then(() => true, () => false)) {
+  await page.addLocatorHandler(prompt, async () => {
     await page.keyboard.press('Escape')
-    await prompt.waitFor({ state: 'hidden' })
-  }
+  })
   const entry = page.getByText(/^(记忆账本|Session Ledger)$/).first()
   if (!(await entry.isVisible())) await page.getByText(/^(更多|More)$/).first().click()
   await entry.click()
