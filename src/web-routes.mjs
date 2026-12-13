@@ -1,6 +1,7 @@
 import { readFile } from 'node:fs/promises'
 import { LedgerError } from './errors.mjs'
 import { createWebService } from './web-service.mjs'
+import { createWebSession } from './web-session.mjs'
 
 const prefix = '/dsh-session-ledger'
 const assets = new Map([
@@ -40,15 +41,27 @@ async function readCommand(req) {
   }
 }
 
-export function createWebHandler(connection, dispatch) {
-  return async (req, res) => {
+export function createWebHandler(connection, dispatch, webSession = () => undefined) {
+  return async function handle(req, res, peer) {
     res.setHeader('Cache-Control', 'no-store')
     res.setHeader('X-Content-Type-Options', 'nosniff')
     res.setHeader('Referrer-Policy', 'no-referrer')
     try {
-      const admission = connection.admit(req)
-      if ('rejection' in admission || !admission.peer || admission.peer !== connection.browserPeer) {
-        return json(res, admission.rejection ?? 403, { error: 'unauthorized' })
+      const routed = arguments.length >= 3
+      let session
+      if (routed) {
+        // Newer WebServer routes receive the Peer already admitted for this request.
+        // A missing or expired Peer must never fall back to a second authentication.
+        session = webSession(peer, req)
+        if (!session) return json(res, 403, { error: 'unauthorized' })
+      } else {
+        // DSH 0.2.2 calls handlers with only the request and response.
+        const admission = connection.admit(req)
+        if ('rejection' in admission || !admission.peer || admission.peer !== connection.browserPeer || admission.peer.signal?.aborted) {
+          return json(res, admission.rejection ?? 403, { error: 'unauthorized' })
+        }
+        peer = admission.peer
+        session = 'legacy'
       }
       const { pathname } = new URL(req.url, 'http://localhost')
       if (pathname === prefix + '/api') {
@@ -56,7 +69,12 @@ export function createWebHandler(connection, dispatch) {
         if (req.headers['x-session-ledger'] !== '1' || !/^application\/json(?:;|$)/i.test(req.headers['content-type'] ?? '')) {
           return json(res, 415, { error: 'invalid_input' })
         }
-        return json(res, 200, await dispatch(await readCommand(req)))
+        const command = await readCommand(req)
+        // Admission can end while a request body is still arriving.
+        if (peer.signal?.aborted || (routed && webSession(peer, req) !== session)) {
+          return json(res, 403, { error: 'unauthorized' })
+        }
+        return json(res, 200, await dispatch(command, session))
       }
       const asset = assets.get(pathname)
       if (!asset) return json(res, 404, { error: 'not_found' })
@@ -90,6 +108,6 @@ export function createWebHandler(connection, dispatch) {
 
 export function registerWeb(ctx, ledger) {
   const dispatch = createWebService({ ledger, workspaceRegistry: ctx.workspaceRegistry, sessionQuery: ctx.sessionQuery })
-  const handler = createWebHandler(ctx.connection, dispatch)
-  ctx.effect(() => ctx.webServer.register({ kind: 'prefix', path: prefix, handler }), 'Session Ledger Web')
+  const handler = createWebHandler(ctx.connection, dispatch, createWebSession(ctx))
+  ctx.effect(() => ctx.webServer.register({ kind: 'prefix', path: prefix, auth: 'required', handler }), 'Session Ledger Web')
 }

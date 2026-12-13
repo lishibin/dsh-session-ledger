@@ -19,13 +19,17 @@ export async function withWebProfile(run, packagePath = packageRoot) {
     const result = spawnSync(dsh, args, { env, encoding: 'utf8', timeout: 120_000 })
     if (result.error) throw result.error
     if (result.status !== 0) throw new Error('DSH setup failed. ' + result.stderr)
+    return result.stdout
   }
+  const add = spec => install(['plugin', '--profile', 'web', 'add', spec])
+  const version = () => install(['plugin', '--profile', 'web', 'exec', 'node', '-p',
+    "require('dsh-session-ledger/package.json').version"]).trim()
   try {
     install(['--version'])
     install(['web', '--dump-config'])
-    install(['plugin', '--profile', 'web', 'add', packagePath])
+    add(packagePath)
     const args = ['web', '--patch', patchPath, '--no-open', '--host', '127.0.0.1', '--port', '0']
-    await run({ home, env, dsh, args, patch: body => writeFile(patchPath, body) })
+    await run({ home, env, dsh, args, add, version, patch: body => writeFile(patchPath, body) })
   } finally {
     await rm(home, { recursive: true, force: true })
   }

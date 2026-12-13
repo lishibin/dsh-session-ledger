@@ -23,6 +23,10 @@ jobs:
 
   host-smoke:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        dsh: ['0.2.2-rc.5', '0.2.3-alpha.4', '0.3.0-alpha.1', '0.3.0-rc.1']
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -30,7 +34,11 @@ jobs:
           node-version: 24
           cache: npm
       - run: npm ci
-      - run: npm install --global @deepseek-ai/dsh@0.2.2-rc.5 pnpm@10.28.0
+      - run: npm install --global @deepseek-ai/dsh@${{ matrix.dsh }} pnpm@10.28.0
+      - name: Pack the plugin for both smoke tests
+        run: |
+          archive="$(npm pack --silent --pack-destination "$RUNNER_TEMP")"
+          echo "LEDGER_SMOKE_PACKAGE=$RUNNER_TEMP/$archive" >> "$GITHUB_ENV"
       - run: npm run smoke:host
         timeout-minutes: 5
       - name: Exercise the packed plugin in Harness Web
@@ -45,5 +53,7 @@ jobs:
           else
             "$browser_dir/node_modules/.bin/playwright" install --with-deps --only-shell chromium
           fi
-          archive="$(npm pack --silent --pack-destination "$RUNNER_TEMP")"
-          LEDGER_SMOKE_PACKAGE="$RUNNER_TEMP/$archive" npm run smoke:web
+          npm run smoke:web
+          if [ "${{ matrix.dsh }}" = "0.2.2-rc.5" ]; then
+            LEDGER_UPGRADE_FROM=dsh-session-ledger@0.2.0 npm run smoke:web
+          fi

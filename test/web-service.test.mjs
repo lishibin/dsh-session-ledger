@@ -90,6 +90,20 @@ test('two concurrent decisions can only consume one review', async () => {
   assert.equal((await call('memories')).items.length, 1)
 })
 
+test('browser scopes isolate temporary references while saved memories stay in the workspace', async () => {
+  const { dispatch } = fixture()
+  const run = (scope, action, data = {}) => dispatch({ action, workspace: 'atlas', ...data }, scope)
+  const result = await run('first', 'search', { query: 'rollback' })
+  const proposal = { source: result.items[0].source, kind: 'decision', text: 'Keep images' }
+  await assert.rejects(run('second', 'preview', proposal), { code: 'expired_reference' })
+  const { review } = await run('first', 'preview', proposal)
+  for (const action of ['confirm', 'dismiss']) {
+    await assert.rejects(run('second', action, { review }), { code: 'expired_reference' })
+  }
+  const saved = await run('first', 'confirm', { review })
+  assert.deepEqual((await run('second', 'memories')).items, [saved])
+})
+
 test('no user-provided workspace path, source metadata or post-preview edits are accepted', async () => {
   const { call, search, draft } = fixture()
   await assert.rejects(call('memories', { workspace: '/private/atlas' }), { code: 'workspace_missing' })
@@ -123,7 +137,7 @@ test('stale content before preview and after review is rejected without a memory
 })
 
 test('default Web search scans one scoped batch per click and guards continuation', async () => {
-  const { sessionQuery, records, call } = fixture()
+  const { sessionQuery, records, call, dispatch } = fixture()
   const scanned = []
   for (let i = 0; i < 12; i++) {
     records.unshift({ header: { id: 'session-' + i, cwd: '/private/atlas' } })
@@ -141,6 +155,7 @@ test('default Web search scans one scoped batch per click and guards continuatio
   assert.deepEqual(first.coverage, { scanned: 12, total: 13 })
   assert.deepEqual(first.items, [])
   assert.equal(scanned.length, 12)
+  await assert.rejects(dispatch({ action: 'more', page: first.next, workspace: 'atlas' }, 'different'), { code: 'expired_reference' })
   await assert.rejects(call('more', { page: first.next, workspace: 'boreal' }), { code: 'expired_reference' })
   const second = await call('more', { page: first.next })
   assert.deepEqual(second.coverage, { scanned: 13, total: 13 })

@@ -68,7 +68,7 @@ export function createWebService({ ledger, workspaceRegistry, sessionQuery, now 
   const sources = references(now, 512)
   const pages = references(now, 64)
   const reviews = references(now, 64)
-  return async function dispatch(input) {
+  return async function dispatch(input, webSession) {
     const parsed = command.safeParse(input)
     if (!parsed.success) throw new LedgerError('invalid_input', 'Invalid request')
     const data = parsed.data
@@ -79,7 +79,7 @@ export function createWebService({ ledger, workspaceRegistry, sessionQuery, now 
     const record = workspaceRegistry.get(data.workspace)
     if (!record?.path) throw new LedgerError('workspace_missing', 'Select an available workspace')
     const workspaceId = record.path
-    const scope = JSON.stringify([record.id, workspaceId])
+    const scope = JSON.stringify([webSession, record.id, workspaceId])
     switch (data.action) {
       case 'search':
       case 'more': {

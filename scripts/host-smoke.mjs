@@ -7,6 +7,35 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { seedPatch, withWebProfile } from './web-profile.mjs'
 
 const web = process.argv.includes('--browser') ? await import('./web-smoke.mjs') : undefined
+const target = process.env.LEDGER_SMOKE_PACKAGE
+const upgradeFrom = process.env.LEDGER_UPGRADE_FROM
+if (upgradeFrom && (!web || !target)) throw new Error('Upgrade checks require --browser and LEDGER_SMOKE_PACKAGE')
+
+async function checkApiClients(entry) {
+  for (const interactions of ['none', 'answer']) {
+    const url = new URL(entry)
+    url.pathname = '/connect'
+    url.searchParams.set('interactions', interactions)
+    const login = await fetch(url, { redirect: 'manual', signal: AbortSignal.timeout(5000) })
+    assert.equal(login.status, 302, 'Host must admit the test API client')
+    const cookie = login.headers.get('set-cookie')?.split(';')[0]
+    assert.ok(cookie, 'Host must issue an API session')
+    // Some Hosts let an authenticated API owner load the application shell.
+    // Rendering that page must never grant access to the panel.
+    const index = await fetch(new URL('/', url), { headers: { cookie }, signal: AbortSignal.timeout(5000) })
+    assert.ok([200, 401, 403].includes(index.status), 'Unexpected Host page response for API client')
+    await index.arrayBuffer()
+    const asset = await fetch(new URL('/dsh-session-ledger/', url), {
+      headers: { cookie }, signal: AbortSignal.timeout(5000),
+    })
+    assert.equal(asset.status, 403, 'API client must not open the panel (' + interactions + ')')
+    const command = await fetch(new URL('/dsh-session-ledger/api', url), {
+      method: 'POST', headers: { cookie, 'Content-Type': 'application/json', 'X-Session-Ledger': '1' },
+      body: JSON.stringify({ action: 'workspaces' }), signal: AbortSignal.timeout(5000),
+    })
+    assert.equal(command.status, 403, 'API client must not access the ledger (' + interactions + ')')
+  }
+}
 
 async function boot({ home, dsh, args, env }, restart) {
   const resultPath = join(home, 'probe.json')
@@ -39,10 +68,13 @@ async function boot({ home, dsh, args, env }, restart) {
           await web.exercise(match[1], restart)
           return
         }
+        await checkApiClients(match[1])
         const login = await fetch(match[1], { redirect: 'manual', signal: AbortSignal.timeout(5000) })
+        assert.equal(login.status, 303, 'Host must admit the test browser')
         const cookie = login.headers.get('set-cookie')?.split(';')[0]
+        assert.ok(cookie, 'Host must issue a browser session')
         const response = await fetch(new URL('/', match[1]), {
-          headers: cookie ? { cookie } : {}, signal: AbortSignal.timeout(5000),
+          headers: { cookie }, signal: AbortSignal.timeout(5000),
         })
         assert.equal(response.status, 200)
         await response.arrayBuffer()
@@ -87,9 +119,16 @@ export async function apply(ctx) {
 `)
   const base = `- insert:\n    - id: ledger-smoke-probe\n      name: ${JSON.stringify(pathToFileURL(probePath).href)}\n`
   await profile.patch(base + (web ? seedPatch : ''))
+  if (upgradeFrom) assert.equal(profile.version(), '0.2.0')
   await boot(profile, false)
   await rm(resultPath)
+  if (upgradeFrom) {
+    profile.add(target)
+    const manifest = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'))
+    assert.equal(profile.version(), manifest.version)
+    console.log('Upgraded the same Web profile from 0.2.0 to ' + manifest.version)
+  }
   if (web) await profile.patch(base + web.indexPatch)
   await boot(profile, true)
   console.log('Host smoke passed: fresh isolated Web profile, no configured secret, ledger services active, HTTP 200, restart successful.')
-}, process.env.LEDGER_SMOKE_PACKAGE || undefined)
+}, upgradeFrom || target || undefined)
