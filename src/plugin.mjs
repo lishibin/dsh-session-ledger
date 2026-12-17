@@ -25,7 +25,10 @@ export const Config = Schema.object({
 export async function apply(ctx, config) {
   const domain = await ctx.storageDomain.open(sessionLedgerDomainSpec)
   const store = createStorageDomainAdapter(domain)
-  const sessionQuery = createHarnessSessionQueryAdapter(ctx.sessionQuery, { extractText: extractSessionEventText })
+  const sessionQuery = createHarnessSessionQueryAdapter(ctx.sessionQuery, {
+    extractText: extractSessionEventText,
+    getProjections: (data, keys) => ctx.get('sessionProjections')?.getProjections?.(data, keys),
+  })
   const ledger = createSessionLedger({
     store,
     sessionQuery,

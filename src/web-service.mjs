@@ -50,18 +50,19 @@ function memoryView({ id, text, kind, status, createdAt, evidence }) {
   return { id, text: redactSensitiveText(text), kind, status, createdAt, sources: evidence.map(sourceView) }
 }
 
-async function readTitles(sessionQuery, items, workspaceId) {
-  const titles = new Map()
-  if (!items.length || !sessionQuery?.readTitleSnapshots) return titles
-  const results = await sessionQuery.readTitleSnapshots(items.map(item => item.sessionId))
+function displayTitle(title) {
+  return title ? limitText(redactSensitiveText(title), 120) : undefined
+}
+
+async function readMissingTitles(sessionQuery, items, workspaceId, titles) {
+  const missing = items.map(item => item.sessionId).filter(id => !titles.has(id))
+  if (!missing.length || !sessionQuery?.readTitleSnapshots) return
+  const results = await sessionQuery.readTitleSnapshots(missing)
   for (const result of results) {
     if (result.status !== 'fulfilled') continue
     const { session, title } = result.value
-    if (session.cwd === workspaceId && title?.title) {
-      titles.set(session.id, limitText(redactSensitiveText(title.title), 120))
-    }
+    if (session.cwd === workspaceId && missing.includes(session.id) && title?.title) titles.set(session.id, title.title)
   }
-  return titles
 }
 
 export function createWebService({ ledger, workspaceRegistry, sessionQuery, now = Date.now }) {
@@ -84,11 +85,17 @@ export function createWebService({ ledger, workspaceRegistry, sessionQuery, now 
       case 'search':
       case 'more': {
         const { query, cursor } = data.action === 'more' ? pages.get(scope, data.page) : data
-        const result = await ledger.searchEvidence({ workspaceId, query, cursor, limit: 12, messagesOnly: true })
-        const titles = await readTitles(sessionQuery, result.items, workspaceId)
+        const titles = new Map()
+        const result = await ledger.searchEvidence({
+          workspaceId, query, cursor, limit: 12, messagesOnly: true,
+          onSessionTitle: (id, title) => titles.set(id, title),
+        })
+        await readMissingTitles(sessionQuery, result.items, workspaceId, titles)
         return {
           items: result.items.map(item => ({
-            ...sourceView(item), title: titles.get(item.sessionId), source: sources.put(scope, item),
+            ...sourceView(item),
+            title: displayTitle(titles.get(item.sessionId)),
+            source: sources.put(scope, item),
           })),
           coverage: result.coverage,
           next: result.nextCursor === undefined ? undefined : pages.put(scope, { query, cursor: result.nextCursor }),

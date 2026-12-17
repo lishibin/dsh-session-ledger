@@ -13,7 +13,14 @@ const messages = { kind: 'type', values: ['user/message', 'assistant/message'] }
 
 // listSessions is newest first. Only an explicit Web search may opt into
 // scanning, and each click reads at most one page of scoped sessions.
-async function scanMessages(sessionQuery, ids, query, limit, cursor) {
+async function scanMessages(sessionQuery, workspaceId, query, limit, cursor) {
+  if (typeof sessionQuery.listSessions !== 'function') {
+    throw new LedgerError('session_query_unavailable', 'ctx.sessionQuery.listSessions is required for a scoped scan')
+  }
+  const records = await sessionQuery.listSessions()
+  const ids = records
+    .filter(record => workspaceKey(record.header) === workspaceId)
+    .map(record => record.header.id)
   const snapshot = sha256(JSON.stringify([query, ids]))
   if (cursor && cursor.snapshot !== snapshot) throw new LedgerError('stale_search', 'Search scope changed')
   const start = cursor?.offset ?? 0
@@ -34,27 +41,63 @@ async function scanMessages(sessionQuery, ids, query, limit, cursor) {
 
 /**
  * Adapt the official ctx.sessionQuery shape to the core's explicit workspace
- * contract. The durable scope remains the canonical session cwd. The
- * adapter constrains search with session id filters
- * before querying, rather than trusting a result-side field that the official
- * SessionRecord does not expose.
+ * contract. Filter the canonical cwd before ranking, then check it again
+ * against the source. Only the unindexed fallback needs to enumerate IDs.
  */
-export function createHarnessSessionQueryAdapter(sessionQuery, { extractText = defaultExtractText } = {}) {
+export function createHarnessSessionQueryAdapter(sessionQuery, { extractText = defaultExtractText, getProjections } = {}) {
   if (!sessionQuery || typeof sessionQuery.searchSessions !== 'function' || typeof sessionQuery.readEvent !== 'function') {
     throw new LedgerError('invalid_session_query', 'ctx.sessionQuery is not available')
   }
   let degraded
+  let rangeReads = typeof sessionQuery.observeSession === 'function'
+
+  function readProjectedTitle(view) {
+    // Only request the title. Older Hosts may have no registered title
+    // projection. Keep title failures separate from evidence failures.
+    let snapshot
+    try {
+      snapshot = getProjections?.(view.data, ['title'])
+    } catch {
+      return undefined
+    }
+    const meta = snapshot?.meta?.title
+    if (!meta || meta.error || meta.seq !== view.cursor || snapshot.asOfSeq !== view.cursor) return undefined
+    const title = snapshot.values?.title
+    return title === null || typeof title === 'string' ? title : undefined
+  }
+
+  // On recent Hosts readEvent enumerates the corpus for each result. An
+  // observation resolves just the matched session and pins its revision.
+  // Keep candidate creation and promotion on their independent exact reads.
+  async function readSource({ sessionId, seq, workspaceId, forSearch, onSessionTitle }) {
+    if (forSearch && rangeReads) {
+      const view = await sessionQuery.observeSession(sessionId, { projectionMode: 'none' })
+      try {
+        if (view.header.id !== sessionId || workspaceKey(view.header) !== workspaceId) return
+        if (typeof view.data?.readEvents === 'function') {
+          if (seq > view.cursor) return
+          const [target] = await view.data.readEvents(seq, seq + 1)
+          // A null title is definitive. An unavailable or stale projection
+          // leaves the Web service free to use its regular batch title read.
+          if (target?.seq === seq && onSessionTitle) {
+            const title = readProjectedTitle(view)
+            if (title !== undefined) onSessionTitle(sessionId, title)
+          }
+          return target && { session: view.header, target }
+        }
+        // Older observation leases have no asynchronous range reader.
+        rangeReads = false
+      } finally {
+        view[Symbol.dispose]()
+      }
+    }
+    return sessionQuery.readEvent({ sessionId, seq })
+  }
+
   return {
     async searchSessions({ query, limit = 20, workspaceId, cursor, messagesOnly = false }) {
-      if (typeof sessionQuery.listSessions !== 'function') {
-        throw new LedgerError('session_query_unavailable', 'ctx.sessionQuery.listSessions is required for workspace scoping')
-      }
-      const records = await sessionQuery.listSessions()
-      const sessionIds = records
-        .filter((record) => workspaceKey(record.header) === workspaceId)
-        .map((record) => record.header.id)
-      if (messagesOnly && cursor?.snapshot) return scanMessages(sessionQuery, sessionIds, query, limit, cursor)
-      if (sessionIds.length === 0) return { items: [] }
+      if (messagesOnly && cursor?.snapshot) return scanMessages(sessionQuery, workspaceId, query, limit, cursor)
+      const values = workspaceId === 'unscoped' ? [null, workspaceId] : [workspaceId]
       let page
       try {
         page = await sessionQuery.searchSessions({
@@ -62,12 +105,12 @@ export function createHarnessSessionQueryAdapter(sessionQuery, { extractText = d
           limit,
           ...(cursor === undefined ? {} : { cursor }),
           ...(messagesOnly ? { eventFilters: [messages] } : {}),
-          sessionFilters: [{ kind: 'id', values: sessionIds }],
+          sessionFilters: [{ kind: 'cwd', values }],
         })
       } catch (error) {
         if (messagesOnly && !cursor && error?.code === 'SESSION_QUERY_SEARCH_DISABLED'
           && typeof sessionQuery.filterEvents === 'function') {
-          return scanMessages(sessionQuery, sessionIds, query, limit)
+          return scanMessages(sessionQuery, workspaceId, query, limit)
         }
         if (['SESSION_QUERY_STALE_CURSOR', 'SESSION_QUERY_INVALID_CURSOR', 'SESSION_QUERY_INDEX_FAILED'].includes(error?.code)) {
           degraded = { code: error.code, reason: error.message }
@@ -85,8 +128,9 @@ export function createHarnessSessionQueryAdapter(sessionQuery, { extractText = d
         nextCursor: page.nextCursor,
       }
     },
-    async readEvent({ sessionId, seq, workspaceId }) {
-      const window = await sessionQuery.readEvent({ sessionId, seq })
+    async readEvent(request) {
+      const { workspaceId } = request
+      const window = await readSource(request)
       if (!window || workspaceKey(window.session) !== workspaceId) return undefined
       const event = window.target
       return {

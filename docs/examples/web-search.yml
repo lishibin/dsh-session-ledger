@@ -1,0 +1,6 @@
+# Optional single-process Harness Web profile. The Host owns this derived
+# full-text index. Give each running profile its own dedicated path.
+- id: session-query-sqlite
+  config:
+    path: !!js dshHomePath('session-ledger-web-search.sqlite')
+    openAt: first-search

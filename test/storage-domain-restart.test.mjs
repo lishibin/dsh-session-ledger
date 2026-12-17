@@ -87,8 +87,20 @@ test('real storage domain restores promoted memories after a process restart', a
     })
     const restored = await secondLedger.listMemories({ workspaceId: 'workspace-a' })
     assert.deepEqual(restored, [memory])
+    restored[0].text = 'modified by caller'
+    restored[0].evidence[0].snippet = 'modified source'
+    restored[0].evidence.push({ sessionId: 'unexpected' })
+    assert.deepEqual(await secondLedger.listMemories({ workspaceId: 'workspace-a' }), [memory])
+    assert.deepEqual(await secondLedger.listMemories({ workspaceId: 'workspace-b' }), [])
     assert.equal((await secondLedger.health()).status, 'ready')
     assert.equal((await createStorageDomainAdapter(second.domain).list('audit')).length, 3)
+    await secondLedger.revoke(memory.id)
+    assert.deepEqual(await secondLedger.listMemories({ workspaceId: 'workspace-a', includeRevoked: false }), [])
+    await secondLedger.delete(memory.id)
+    assert.deepEqual(await secondLedger.listMemories({ workspaceId: 'workspace-a' }), [])
+    const [deleted] = await secondLedger.listMemories({ workspaceId: 'workspace-a', includeDeleted: true })
+    assert.equal(deleted.text, '')
+    assert.deepEqual(deleted.evidence, [])
   } finally {
     if (first) await closeRealDomain(first)
     if (second) await closeRealDomain(second)
