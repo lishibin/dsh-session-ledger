@@ -30,6 +30,18 @@ export function createStorageDomainAdapter(domain) {
     async list(table) {
       return [...getTable(domain, table).entries()].map(([, value]) => clone(value))
     },
+    // Domain entries are immutable references. In schema v1 only the
+    // evidence array and its flat source records need separate copies.
+    async listMemorySnapshots(workspaceId) {
+      const snapshots = []
+      for (const [, record] of getTable(domain, 'memories').entries()) {
+        if (record.workspaceId !== workspaceId) continue
+        snapshots.push(record.schemaVersion === 1
+          ? { ...record, evidence: record.evidence.map(source => ({ ...source })) }
+          : clone(record))
+      }
+      return snapshots
+    },
     async appendAudit(entry) {
       await getTable(domain, 'audit').put(String(entry.id), clone(entry))
     },

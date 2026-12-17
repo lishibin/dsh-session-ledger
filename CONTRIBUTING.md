@@ -21,6 +21,11 @@ npm run bench:m4
 For Web changes, run `npm run smoke:host` and `npm run smoke:web` with the
 [isolated Web test setup](docs/release/m6.md). Test with synthetic sessions only.
 
+For search changes, run `npm run bench:m7 -- --smoke` with the
+[M7 Host setup](docs/design/m7.md#复现实验). Run the full benchmark on a
+fixed machine before reporting restart latency. Include `--browser` to measure
+when the first source becomes visible.
+
 Do not commit real session data, secrets, confirmation tokens, generated
 benchmark fixtures, or `bench/results` output. New durable fields need a schema
 version, a restart test, and an explanation in the design documentation.

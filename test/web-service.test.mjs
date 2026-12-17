@@ -4,7 +4,7 @@ import { createSessionLedger, InMemoryLedgerStore } from '../src/index.mjs'
 import { createHarnessSessionQueryAdapter } from '../src/session-query-adapter.mjs'
 import { createWebService } from '../src/web-service.mjs'
 
-function fixture() {
+function fixture(overrides = {}, adapterOptions) {
   let now = Date.UTC(2026, 10, 1)
   const entries = [
     { id: 'atlas', path: '/private/atlas', title: 'Atlas' },
@@ -15,10 +15,11 @@ function fixture() {
   const sessionQuery = {
     async listSessions() { return records },
     async searchSessions({ sessionFilters, eventFilters, limit }) {
-      const id = sessionFilters[0].values[0]
+      const cwd = sessionFilters[0].values[0]
+      assert.equal(sessionFilters[0].kind, 'cwd')
       assert.equal(limit, 12)
       assert.deepEqual(eventFilters, [{ kind: 'type', values: ['user/message', 'assistant/message'] }])
-      const { header } = records.find(r => r.header.id === id)
+      const { header } = records.find(r => r.header.cwd === cwd)
       return { items: [{ header, bestMatch: { ...event, snippet: 'untrusted' } }] }
     },
     async readEvent({ sessionId }) {
@@ -32,8 +33,9 @@ function fixture() {
       }))
     },
   }
+  Object.assign(sessionQuery, overrides)
   const ledger = createSessionLedger({
-    store: new InMemoryLedgerStore(), sessionQuery: createHarnessSessionQueryAdapter(sessionQuery),
+    store: new InMemoryLedgerStore(), sessionQuery: createHarnessSessionQueryAdapter(sessionQuery, adapterOptions),
     confirmationSecret: 'host-only', now: () => now,
   })
   const registry = { list: () => entries, get: id => entries.find(item => item.id === id) }
@@ -188,4 +190,84 @@ test('long history is redacted before clipping and retains the matching text', a
   assert.doesNotMatch(source.snippet, /s{10}|\uFFFD|[\uD800-\uDFFF]/u)
   event.type = 'tool/result'
   assert.deepEqual((await call('search', { query: 'rollback' })).items, [])
+})
+
+test('a foreign indexed hit is dropped before accessing the source or title', async () => {
+  const { call } = fixture({
+    async searchSessions() {
+      return { items: [{ header: { id: 'other', cwd: '/private/boreal' },
+        bestMatch: { seq: 0, time: 1000, snippet: 'other workspace' } }] }
+    },
+    async observeSession() { assert.fail('foreign observation') },
+    async readEvent() { assert.fail('foreign event') },
+    async readTitleSnapshots() { assert.fail('foreign title') },
+  })
+  assert.deepEqual((await call('search', { query: 'policy' })).items, [])
+})
+
+test('Web reads current titles with the evidence and falls back only for missing snapshots', async () => {
+  const reads = []
+  const observed = []
+  let title = 'Plan password=hide-this'
+  let cursor = 42
+  let failed = false
+  const { call, event, draft, ledger } = fixture({
+    async observeSession(id) {
+      return {
+        header: { id, cwd: '/private/atlas' }, cursor: 42,
+        data: { id, async readEvents() { return [event] } },
+        [Symbol.dispose]() {},
+      }
+    },
+    async readTitleSnapshots(ids) {
+      reads.push(ids)
+      return ids.map(id => ({ status: 'fulfilled', value: {
+        session: { cwd: '/private/atlas', id }, title: { title: 'Batch title' },
+      } }))
+    },
+  }, {
+    getProjections(data, keys) {
+      observed.push([data.id, keys])
+      if (failed) throw new Error('projection unavailable')
+      return { asOfSeq: cursor, meta: { title: { seq: cursor, error: false } }, values: { title } }
+    },
+  })
+  const searchTitle = async () => (await call('search', { query: 'rollback' })).items[0].title
+  assert.equal(await searchTitle(), 'Plan password=[REDACTED_SECRET]')
+  assert.deepEqual(observed, [['atlas-release', ['title']]])
+  await draft()
+  assert.doesNotMatch(JSON.stringify(await ledger.store.list('candidates')), /hide-this|Plan password/)
+  title = null
+  assert.equal(await searchTitle(), undefined)
+  assert.equal(reads.length, 0)
+  cursor--
+  assert.equal(await searchTitle(), 'Batch title')
+  failed = true
+  assert.equal(await searchTitle(), 'Batch title')
+  assert.deepEqual(reads, [['atlas-release'], ['atlas-release']])
+})
+
+test('a pinned search result never substitutes for fresh source checks on preview and confirm', async () => {
+  let observations = 0
+  let disposed = 0
+  const { event, call, draft, search } = fixture({
+    async observeSession(id) {
+      observations++
+      return {
+        header: { id, cwd: '/private/atlas' }, cursor: 42,
+        data: { async readEvents() { return [{ ...event, text: 'original rollback policy' }] } },
+        [Symbol.dispose]() { disposed++ },
+      }
+    },
+  })
+  const hit = await search()
+  await assert.rejects(call('preview', { source: hit.source, text: 'policy', kind: 'decision' }),
+    { code: 'evidence_changed' })
+  event.text = 'original rollback policy'
+  const review = await draft()
+  event.text = 'edited since review'
+  await assert.rejects(call('confirm', { review: review.review }), { code: 'evidence_changed' })
+  assert.equal(observations, 2)
+  assert.equal(disposed, 2)
+  assert.deepEqual((await call('memories')).items, [])
 })

@@ -81,7 +81,7 @@ test('candidate requires confirmation and promotion is idempotent', async () => 
   assert.equal((await ledger.listMemories({ workspaceId: 'workspace-a' })).length, 1)
 })
 
-test('concurrent promotion is serialized and creates one memory', async () => {
+test('100 concurrent retries of the same approval produce a single memory', async () => {
   const { ledger } = createFixture()
   const evidence = (await ledger.searchEvidence({ workspaceId: 'workspace-a', query: 'rollback' })).items
   const candidate = await ledger.createCandidate({
@@ -90,11 +90,9 @@ test('concurrent promotion is serialized and creates one memory', async () => {
     evidence,
   })
   const confirmation = await ledger.issueConfirmation(candidate.id)
-  const [first, second] = await Promise.all([
-    ledger.promote(candidate.id, confirmation.token),
-    ledger.promote(candidate.id, confirmation.token),
-  ])
-  assert.equal(first.id, second.id)
+  const results = await Promise.all(Array.from({ length: 100 }, () =>
+    ledger.promote(candidate.id, confirmation.token)))
+  assert.equal(new Set(results.map(item => item.id)).size, 1)
   assert.equal((await ledger.listMemories({ workspaceId: 'workspace-a' })).length, 1)
 })
 
@@ -197,6 +195,21 @@ test('revoke and delete preserve auditable metadata while removing content', asy
     ledger.revoke(memory.id),
     (error) => error instanceof LedgerError && error.code === 'invalid_state',
   )
+})
+
+test('the ledger still checks workspace and lifecycle on scoped storage results', async () => {
+  const { ledger } = createFixture()
+  const workspaceId = 'workspace-a'
+  const active = { workspaceId, id: 'kept', status: 'active' }
+  ledger.store.listMemorySnapshots = async scope => {
+    assert.equal(scope, workspaceId)
+    return [
+      active, { ...active, workspaceId: 'workspace-b' },
+      { ...active, status: 'deleted' }, { ...active, status: 'revoked' },
+    ]
+  }
+  ledger.store.list = () => assert.fail('do not load unrelated tables or workspaces')
+  assert.deepEqual(await ledger.listMemories({ workspaceId, includeRevoked: false }), [active])
 })
 
 test('health reports storage and query readiness', async () => {

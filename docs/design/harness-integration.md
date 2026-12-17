@@ -2,10 +2,11 @@
 
 ## 已接入的真实接口
 
-目标发行线为 `@deepseek-ai/dsh@0.2.2-rc.5`（兼容范围为 `>=0.2.2-rc.4 <0.3.0`）。
+插件声明的 DSH 兼容范围为 `>=0.2.2-rc.4 <0.3.0`。基础兼容性覆盖 `0.2.2-rc.5`，M7 的持久化检索验证使用 `0.3.0-rc.3`。
 
-- `ctx.sessionQuery.searchSessions()`：通过 `SessionSearchRequest.sessionFilters` 限定会话 ID；
-- `ctx.sessionQuery.listSessions()`：读取带 `header` 的逻辑会话记录，用于工作区筛选；
+- `ctx.sessionQuery.searchSessions()` 通过 `cwd` 在排序和分页前限定工作区。
+- `ctx.sessionQuery.listSessions()` 仅在全文检索关闭时为 Web 分页扫描枚举会话。
+- 新版 Host 可用 `observeSession()` 和 `data.readEvents(seq, seq + 1)` 读取命中的事件。在同一观察对象上按需查询 `title` 投影，结束即释放。投影不可用时沿用 `readTitleSnapshots()`。
 - `ctx.sessionQuery.readEvent()`：从返回的 `window.target` 提取事件序号、时间和正文；
 - `extractSessionEventText()`：复用官方事件语义抽取规则，避免自行解释 SessionEvent；
 - `ctx.storageDomain.open(sessionLedgerDomainSpec)`：打开版本为 1 的 `session_ledger` domain；
@@ -22,9 +23,9 @@
 
 ## 当前工作区边界
 
-官方 `SessionHeader` 提供 `cwd`，而不是 workspace registry ID。当前适配器把 `cwd` 原样作为 `workspaceId`，并且先调用 `listSessions()` 得到同一 cwd 的 session ids，再把这些 ids 传给全文查询。
+Web 请求使用工作区注册 ID。Host 通过 `workspaceRegistry` 查到规范路径，适配器将其作为 `SessionHeader.cwd` 过滤条件，账本继续用该路径作为 `workspaceId`。旧数据无需迁移。
 
-这保证了第一版不会把不存在的 workspace 字段写进来源记录，但首次搜索会增加一次会话元数据列表调用。后续接入 `ctx.workspaceRegistry` 后，可以把 workspace 成员关系交给官方 workspace 服务，减少这层转换。
+检索时核对命中记录与原会话的工作区、会话 ID 和事件序号。缺少区间读取能力时使用 `readEvent()`。创建候选和确认保存仍分别用 `readEvent()` 重新取证，搜索结果不会替代这两次复核。参见 [M7](m7.md)。
 
 ## 安装形态
 
@@ -38,21 +39,12 @@
         confirmationSecret: !!js process.env.DSH_SESSION_LEDGER_SECRET
 ```
 
-启动前设置密钥：
+无需预设密钥。默认每次激活产生新的随机确认密钥，重启后需要重新预览。启用插件请使用原有 Web 配置。
 
 ```bash
-export DSH_SESSION_LEDGER_SECRET="use-a-profile-specific-random-secret"
-dsh plugin --profile demo add /absolute/path/to/dsh-session-ledger
-dsh --profile demo --dump-config
+dsh plugin --profile web add /absolute/path/to/dsh-session-ledger
+dsh web --dump-config
 ```
-
-本地有 Harness 可执行文件时，可以用仓库内的 smoke test 重复执行同样检查：
-
-```bash
-DSH_PROFILE=demo npm run smoke:host
-```
-
-如果命令名不是 `dsh`，设置 `DSH_BIN=/absolute/path/to/dsh`。该检查会安装当前包到指定 profile，并要求 profile 配置成功导出；它不会自动启动一个长期运行的 Host 进程。
 
 插件要求宿主 profile 已经提供 `sessionQuery`、`storageDomain` 和 `userQuestions`；缺少任一服务时，Cordis 会让插件保持 pending，而不是以空历史启动。
 
@@ -60,6 +52,7 @@ M3 的确认入口是 `ctx.sessionLedgerConfirmation.request({ candidateId, kind
 
 ## Host smoke 的执行边界
 
-真实 Domain 重启测试已经使用官方 `dsh-storage-domain` 与 `dsh-storage-json` 完成。Node 24 和 `dsh@0.2.2-rc.5` 已安装后，隔离 profile 的 Host smoke 也已执行：插件安装、配置导出通过，`dsh --profile demo --no-open` 保持运行超过 15 秒且没有启动错误，随后手动终止进程。
-
-尚未覆盖的是端到端记忆操作：当前 smoke 没有注入真实会话事件，也没有从运行中的 Host 调用 `ctx.sessionLedger` 的候选创建和晋升流程。该项需要带有可读历史会话的 Harness profile 或专门的 Host fixture。
+- `npm test` 通过官方 `dsh-storage-domain` 和 `dsh-storage-json` 验证持久化与重新打开。
+- `npm run smoke:host` 使用临时 `DSH_HOME` 安装插件、启动真实 Web 服务，检查浏览器权限、API 客户端拒绝和重启。可用 `DSH_BIN` 指定可执行文件。
+- [浏览器测试](../release/m6.md#开发验证)通过真实侧栏验证合成会话搜索、预览、保存、回溯、撤销和删除。
+- [M7 基准](m7.md)使用独立的临时配置与持久化索引，分别测量 Web API 响应和浏览器首屏，并核验重启后的来源和工作区隔离。

@@ -10,7 +10,7 @@ test('Harness adapter scopes official SessionRecord shapes by cwd', async () => 
   let searchRequest
   const official = {
     async listSessions() {
-      return headers.map((header) => ({ header, live: false, persisted: true }))
+      assert.fail('indexed search must not list the corpus')
     },
     async searchSessions(request) {
       searchRequest = request
@@ -37,7 +37,7 @@ test('Harness adapter scopes official SessionRecord shapes by cwd', async () => 
   const page = await adapter.searchSessions({ query: 'rollback', workspaceId: '/repo/a', limit: 10 })
   assert.equal(page.items[0].workspaceId, '/repo/a')
   assert.equal(page.items[0].eventSeq, 4)
-  assert.deepEqual(searchRequest.sessionFilters, [{ kind: 'id', values: ['session-a'] }])
+  assert.deepEqual(searchRequest.sessionFilters, [{ kind: 'cwd', values: ['/repo/a'] }])
   const event = await adapter.readEvent({ sessionId: 'session-a', seq: 4, workspaceId: '/repo/a' })
   assert.equal(event.eventTime, '1970-01-01T00:00:01.000Z')
   assert.equal(event.text, 'rollback to previous image')
@@ -79,4 +79,75 @@ test('Harness adapter reports degraded health after a stale cursor', async () =>
     code: 'SESSION_QUERY_STALE_CURSOR',
     reason: 'session-search cursor is stale',
   })
+})
+
+test('indexed paging stays scoped and never enumerates session records', async () => {
+  const requests = []
+  const adapter = createHarnessSessionQueryAdapter({
+    async searchSessions(request) { requests.push(request); return { items: [] } },
+    async readEvent() { assert.fail('no hits') },
+  })
+  await adapter.searchSessions({ query: 'policy', workspaceId: '/atlas', cursor: 'page-2', messagesOnly: true })
+  await adapter.searchSessions({ query: 'policy', workspaceId: 'unscoped' })
+  assert.deepEqual(requests[0], {
+    query: 'policy', limit: 20, cursor: 'page-2',
+    sessionFilters: [{ kind: 'cwd', values: ['/atlas'] }],
+    eventFilters: [{ kind: 'type', values: ['user/message', 'assistant/message'] }],
+  })
+  assert.deepEqual(requests[1].sessionFilters, [{ kind: 'cwd', values: [null, 'unscoped'] }])
+})
+
+test('search reads only the selected event and disposes its observation on every path', async () => {
+  const args = { sessionId: 'a', seq: 3, workspaceId: '/atlas', forSearch: true }
+  let header = { id: 'a', cwd: '/atlas' }
+  let cursor = 3
+  let releases = 0
+  let reads = 0
+  const data = {
+    async readEvents(start, end) {
+      assert.deepEqual([start, end], [3, 4])
+      reads++
+      return [{ seq: 3, type: 'user/message', text: 'deploy', time: 1000 }]
+    },
+  }
+  const adapter = createHarnessSessionQueryAdapter({
+    async searchSessions() {},
+    async readEvent() { assert.fail('unexpected full read') },
+    async observeSession(id, options) {
+      assert.equal(id, 'a')
+      assert.deepEqual(options, { projectionMode: 'none' })
+      return { header, cursor, data, [Symbol.dispose]() { releases++ } }
+    },
+  })
+  assert.equal((await adapter.readEvent(args)).text, 'deploy')
+  assert.equal(await adapter.readEvent({ ...args, workspaceId: '/boreal' }), undefined)
+  header = { ...header, id: 'other' }
+  assert.equal(await adapter.readEvent(args), undefined)
+  header = { ...header, id: 'a' }
+  cursor = 2
+  assert.equal(await adapter.readEvent(args), undefined)
+  assert.equal(reads, 1)
+  cursor = 3
+  data.readEvents = async () => { throw new Error('source read failed') }
+  await assert.rejects(adapter.readEvent(args), /source read failed/)
+  assert.equal(releases, 5)
+})
+
+test('legacy Hosts without range reads release the lease and use exact reads', async () => {
+  const args = { sessionId: 'a', seq: 0, workspaceId: '/atlas', forSearch: true }
+  const header = { id: 'a', cwd: '/atlas' }
+  let releases = 0
+  let reads = 0
+  const adapter = createHarnessSessionQueryAdapter({
+    async searchSessions() {},
+    async readEvent(request) {
+      assert.deepEqual(request, { sessionId: 'a', seq: 0 })
+      reads++
+      return { session: header, target: { seq: 0, text: 'legacy', time: 0 } }
+    },
+    async observeSession() { return { header, [Symbol.dispose]() { releases++ } } },
+  })
+  for (let i = 0; i < 2; i++) assert.equal((await adapter.readEvent(args)).text, 'legacy')
+  assert.equal(releases, 1)
+  assert.equal(reads, 2)
 })

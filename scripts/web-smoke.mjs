@@ -7,16 +7,17 @@ const { chromium } = createRequire(import.meta.url)(process.env.DSH_PLAYWRIGHT_P
 const captures = process.env.LEDGER_SCREENSHOTS
 export const indexPatch = "- id: session-query-sqlite\n  config:\n    path: ':memory:'\n    openAt: first-search\n"
 
-async function snapshot(page, name) {
+export async function snapshot(page, name) {
   if (!captures) return
   await mkdir(captures, { recursive: true })
   await page.screenshot({ path: join(captures, name + '.png'), animations: 'disabled' })
 }
 
-async function openPanel(page, url) {
+export async function openPanel(page, url) {
   await page.goto(url, { waitUntil: 'domcontentloaded' })
   const consent = page.getByRole('button', { name: /^(继续|Continue|我已了解|我知道了)$/ }).first()
-  await consent.click({ timeout: 6000 }).catch(() => {})
+  // Recent Hosts can show the preview notice after the panel is visible.
+  await page.addLocatorHandler(consent, async () => { await consent.click() })
   await page.getByText(/^(插件|Plugins)$/).first().waitFor({ timeout: 18000 })
   // The optional account prompt can arrive even after the panel has opened.
   const prompt = page.getByRole('button', { name: /API Key/i }).first()
@@ -29,8 +30,12 @@ async function openPanel(page, url) {
   return page.frameLocator('iframe[title="记忆账本"], iframe[title="Session Ledger"]')
 }
 
+export function launchBrowser() {
+  return chromium.launch({ headless: true, executablePath: process.env.DSH_CHROME_PATH || undefined })
+}
+
 export async function exercise(url, restart) {
-  const browser = await chromium.launch({ headless: true, executablePath: process.env.DSH_CHROME_PATH || undefined })
+  const browser = await launchBrowser()
   const page = await browser.newPage({
     locale: restart ? 'en-US' : 'zh-CN', viewport: { width: 1280, height: 820 }, colorScheme: restart ? 'dark' : 'light',
   })

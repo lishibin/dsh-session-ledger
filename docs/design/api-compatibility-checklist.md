@@ -24,13 +24,18 @@
 - 缺失路由 backend 时，`ctx.storageDomain.open()` 返回稳定的 `backend-not-found` 错误。
 - `session_ledger` Domain 的跨重启恢复和真实 Host 启动 smoke 已通过。
 
+## M7 补充
+
+- DSH `0.3.0-rc.3` 的 Web 配置支持[独立持久化路径和首次搜索时打开](../examples/web-search.yml)。单个路径只供一个运行中的 Host 使用。
+- 命中事件可通过 `observeSession` 返回的 `data.readEvents` 读取。旧版服务继续支持 `readEvent`。账本不读取 Host 私有索引。
+- `sessionProjections.getProjections(data, ['title'])` 为可选优化。仅同一游标的可用标题会随原始事件一起返回。缺失、失败和落后的标题按需改用 `readTitleSnapshots`。
+- [真实 Host 基准](m7.md) 统计公开持久化句柄返回的事件。SQLite 内部写入量和重建次数仍需提供方报告。
+
 ## 尚未确认、禁止写死的接口
 
 1. 具体确认 UI 的视觉呈现仍由 answerer 决定，插件只依赖 `ctx.userQuestions.ask()` 的稳定服务和 approval intent；
 2. SQLite provider 的索引滞后、最后索引事件和 full rebuild 诊断接口；
-3. 插件配置中持久化查询索引路径的最终写法；
-4. 目标发行线是否允许插件声明并复用 `session-query-sqlite`；
-5. `dsh-superagent` Ticket 对象的稳定扩展点。
+3. `dsh-superagent` Ticket 对象的稳定扩展点。
 
 ## 复核命令
 

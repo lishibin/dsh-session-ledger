@@ -13,6 +13,8 @@ dsh web
 
 打开侧栏的 **记忆账本**（Session Ledger），选择工作区后搜索你记得的一段话。入口也可能收在 **更多** 中。升级时请继续使用原来的 Web 配置和工作区，保留已保存的记忆与来源。
 
+如果需要跨重启复用全文索引，可按[持久化搜索说明](docs/design/m7.md#启用持久化搜索)启用 Harness 自带的 SQLite 搜索。首次建立索引需要额外时间和磁盘空间。插件不会自动更改你的 Web 配置。
+
 如果预览版 DSH 的侧栏能看到入口，打开时却返回 HTTP 500，请参阅 [0.2.1 兼容性说明](docs/release/0.2.1.md)。使用 npm 上的 `0.2.0` 时，建议搭配 DSH `0.2.2-rc.5`。
 
 ## 用示例会话试用
@@ -53,6 +55,8 @@ M1 账本核心、真实 Harness 适配器、Domain 重启恢复测试和 Host s
 M3 已接入 Harness 的 `ctx.userQuestions` approval intent：`ctx.sessionLedgerConfirmation.request()` 展示候选和来源，只有用户选择保存才晋升长期记忆，拒绝则转为 `dismissed`。
 
 M5 已补齐来源二次验证、确认凭证防重放和记忆生命周期状态机：晋升前复核事件身份、内容哈希、时间和来源版本；重复签发会使旧确认失效；并发晋升按候选串行化且保持幂等。详见 [`docs/release/m5.md`](docs/release/m5.md)。
+
+**M7 是插件 v0.3.0 的核心目标。** 我们计划在 10 万条合成事件、1,000 个会话和 10 个工作区上复用已有索引，让重启后第一次点击搜索到看见原话和来源的 P95 低于 1 秒。Host 启动时间、首次建库和增量更新单独测量。详见 [M7 方案与验证记录](docs/design/m7.md)。
 
 `src/plugin.mjs` 打开 `session_ledger` domain，提供 `ctx.sessionLedger` 与 `ctx.sessionLedgerConfirmation`。Web 端只提交工作区 ID，Host 通过 `workspaceRegistry` 解析规范路径。账本沿用 `SessionHeader.cwd` 作为存储范围，旧数据无需迁移。Web 的预览和确认编号只在当前 Host 进程内有效。
 

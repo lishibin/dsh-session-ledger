@@ -90,7 +90,7 @@ export class SessionLedger {
     else await this.store.put('audit', entry.id, entry)
   }
 
-  async searchEvidence({ workspaceId, query, limit = 20, cursor, messagesOnly = false }) {
+  async searchEvidence({ workspaceId, query, limit = 20, cursor, messagesOnly = false, onSessionTitle }) {
     assertWorkspace(workspaceId)
     assertNonEmpty(query, 'query')
     if (!Number.isInteger(limit) || limit < 1 || limit > 100) {
@@ -105,7 +105,9 @@ export class SessionLedger {
     for (const rawHit of asArray(response)) {
       const hit = normalizeHit(rawHit, workspaceId)
       if (!hit || hit.workspaceId !== workspaceId) continue
-      const rawEvent = await this.sessionQuery.readEvent({ sessionId: hit.sessionId, seq: hit.eventSeq, workspaceId })
+      const rawEvent = await this.sessionQuery.readEvent({
+        sessionId: hit.sessionId, seq: hit.eventSeq, workspaceId, forSearch: true, onSessionTitle,
+      })
       if (!rawEvent) {
         throw new LedgerError('source_unavailable', `event ${hit.sessionId}:${hit.eventSeq} could not be read`, { hit })
       }
@@ -376,12 +378,15 @@ export class SessionLedger {
 
   async listMemories({ workspaceId, includeRevoked = true, includeDeleted = false } = {}) {
     assertWorkspace(workspaceId)
-    const records = typeof this.store.list === 'function' ? await this.store.list(memoryTable) : []
-    return records.filter((record) => (
+    const scoped = typeof this.store.listMemorySnapshots === 'function'
+    const records = scoped ? await this.store.listMemorySnapshots(workspaceId)
+      : typeof this.store.list === 'function' ? await this.store.list(memoryTable) : []
+    const visible = records.filter((record) => (
       record.workspaceId === workspaceId
       && (includeDeleted || record.status !== 'deleted')
       && (includeRevoked || record.status !== 'revoked')
-    )).map((record) => structuredClone(record))
+    ))
+    return scoped ? visible : structuredClone(visible)
   }
 
   async #getMemory(memoryId, workspaceId) {
