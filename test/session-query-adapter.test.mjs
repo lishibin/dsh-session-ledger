@@ -151,3 +151,28 @@ test('legacy Hosts without range reads release the lease and use exact reads', a
   assert.equal(releases, 1)
   assert.equal(reads, 2)
 })
+
+test('only the first Web search retries a transient persistence snapshot failure once', async () => {
+  const failed = Object.assign(new Error('unstable index snapshot'), { code: 'SESSION_QUERY_PERSISTENCE_FAILED' })
+  const requests = []
+  let failure = failed
+  const adapter = createHarnessSessionQueryAdapter({
+    async searchSessions(request) {
+      requests.push(request)
+      if (requests.length !== 2) throw failure
+      return { items: [] }
+    },
+    async listSessions() { assert.fail('never scan on snapshot errors') },
+    async readEvent() { assert.fail('no source') },
+  })
+  const query = { query: 'release', workspaceId: 'atlas', messagesOnly: true }
+  assert.deepEqual((await adapter.searchSessions(query)).items, [])
+  assert.deepEqual(requests[0], requests[1])
+  await assert.rejects(adapter.searchSessions(query), failed)
+  assert.equal(requests.length, 4)
+  await assert.rejects(adapter.searchSessions({ ...query, cursor: 'older' }), failed)
+  await assert.rejects(adapter.searchSessions({ ...query, messagesOnly: false }), failed)
+  failure = Object.assign(new Error('storage', { cause: new Error('disk') }), { code: failed.code })
+  await assert.rejects(adapter.searchSessions(query), failure)
+  assert.equal(requests.length, 7)
+})

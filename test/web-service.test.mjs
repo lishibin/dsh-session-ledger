@@ -271,3 +271,121 @@ test('a pinned search result never substitutes for fresh source checks on previe
   assert.equal(disposed, 2)
   assert.deepEqual((await call('memories')).items, [])
 })
+
+test('forget requires a scoped, single-use review and invalidates every stale source handle', async () => {
+  const { call, dispatch, draft, search, event, ledger } = fixture()
+  const hit = await search()
+  const other = await dispatch({ action: 'search', workspace: 'atlas', query: 'rollback' }, 'other-tab')
+  const stale = await draft()
+  const target = { source: hit.source }
+  const preview = await call('previewForget', { target })
+  assert.deepEqual(preview.counts, { candidates: 1, memories: 0, cleared: 0 })
+  assert.equal(preview.multipleSources, false)
+  assert.equal(preview.source.eventSeq, event.seq)
+  assert.doesNotMatch(JSON.stringify(preview), /do-not-return|private|contentHash|fingerprint|host-only/)
+  assert.deepEqual(await ledger.store.list('forgotten'), [])
+  const review = preview.review
+  await assert.rejects(call('confirmForget', { workspace: 'boreal', review }), { code: 'expired_reference' })
+  await assert.rejects(dispatch({ action: 'confirmForget', workspace: 'atlas', review }, 'other-tab'),
+    { code: 'expired_reference' })
+  await assert.rejects(call('confirm', { review }), { code: 'expired_reference' })
+  await assert.rejects(call('confirmForget', { review, target }), { code: 'invalid_input' })
+  const [win, lose] = await Promise.allSettled([call('confirmForget', { review }), call('confirmForget', { review })])
+  assert.deepEqual(win.value, { status: 'forgotten', counts: preview.counts })
+  assert.equal(lose.reason.code, 'expired_reference')
+  await assert.rejects(call('confirm', { review: stale.review }), { code: 'expired_reference' })
+  await assert.rejects(call('previewForget', { target }), { code: 'expired_reference' })
+  await assert.rejects(dispatch({
+    action: 'preview', workspace: 'atlas', source: other.items[0].source, text: 'stale', kind: 'decision',
+  }, 'other-tab'), { code: 'expired_reference' })
+  assert.equal(await search(), undefined)
+  assert.equal((await call('search', { query: 'rollback', workspace: 'boreal' })).items.length, 1)
+})
+
+test('source reviews can be canceled, expire, and cannot be supplied with raw event addresses', async () => {
+  const { call, tick, search, ledger } = fixture()
+  const hit = await search()
+  const target = { source: hit.source }
+  const { review } = await call('previewForget', { target })
+  assert.deepEqual(await call('cancelForget', { review }), { status: 'canceled' })
+  await assert.rejects(call('confirmForget', { review }), { code: 'expired_reference' })
+  const next = await call('previewForget', { target })
+  tick(300_000)
+  await assert.rejects(call('confirmForget', { review: next.review }), { code: 'expired_reference' })
+  await assert.rejects(call('previewForget', { target: hit }), { code: 'invalid_input' })
+  await assert.rejects(call('previewForget', {
+    target: { sessionId: hit.sessionId, eventSeq: hit.eventSeq },
+  }), { code: 'invalid_input' })
+  assert.deepEqual(await ledger.store.list('forgotten'), [])
+  assert.equal((await search()).eventSeq, hit.eventSeq)
+})
+
+test('a revoked memory can be forgotten from its saved reference even if the Host no longer has the source', async () => {
+  const { call, draft, sessionQuery } = fixture()
+  const { review } = await draft()
+  const memory = await call('confirm', { review })
+  const target = { memoryId: memory.id, sourceIndex: 0 }
+  await assert.rejects(call('previewForget', { target, workspace: 'boreal' }), { code: 'not_found' })
+  await assert.rejects(call('previewForget', { target: { ...target, sourceIndex: 1 } }), { code: 'invalid_input' })
+  const first = await call('previewForget', { target })
+  await call('revoke', { memoryId: memory.id })
+  await assert.rejects(call('confirmForget', { review: first.review }), { code: 'forget_changed' })
+  sessionQuery.readEvent = () => assert.fail('should not require a deleted original')
+  const plan = await call('previewForget', { target })
+  assert.deepEqual(plan.source, memory.sources[0])
+  assert.deepEqual(plan.counts, { candidates: 1, memories: 1, cleared: 0 })
+  assert.equal((await call('confirmForget', { review: plan.review })).status, 'forgotten')
+  assert.deepEqual(await call('memories'), { items: [] })
+})
+
+test('a forget during title lookup cannot restore old Web search results', async () => {
+  const { call, search, sessionQuery } = fixture()
+  const target = { source: (await search()).source }
+  const { review } = await call('previewForget', { target })
+  sessionQuery.readTitleSnapshots = async () => {
+    await call('confirmForget', { review })
+    return []
+  }
+  assert.equal(await search(), undefined)
+})
+
+test('forgetting one event leaves a different matching message in the same session available', async () => {
+  for (const indexed of [true, false]) {
+    const { search, call, sessionQuery, records, event } = fixture()
+    const session = records[0].header
+    const alternative = { ...event, seq: 10, text: 'A different rollback policy' }
+    const reads = []
+    sessionQuery.readEvent = async ({ seq }) => {
+      reads.push(seq)
+      return { session, target: seq === alternative.seq ? alternative : event }
+    }
+    let secondaryCalls = 0
+    if (indexed) {
+      sessionQuery.listSessions = () => assert.fail('never scan for indexed alternatives')
+      sessionQuery.searchEvents = async request => {
+        secondaryCalls++
+        assert.deepEqual(request, {
+          sessionId: session.id, query: 'rollback', limit: 12,
+          filters: [{ kind: 'type', values: ['user/message', 'assistant/message'] }],
+        })
+        return { session, items: [event, alternative] }
+      }
+    } else {
+      sessionQuery.searchSessions = async () => { throw Object.assign(new Error(), { code: 'SESSION_QUERY_SEARCH_DISABLED' }) }
+      sessionQuery.filterEvents = async () => [alternative, event]
+    }
+    const hit = await search()
+    assert.equal(hit.eventSeq, event.seq)
+    assert.equal(secondaryCalls, 0)
+    const { review } = await call('previewForget', { target: { source: hit.source } })
+    await call('confirmForget', { review })
+    assert.equal((await search()).eventSeq, alternative.seq)
+    assert.equal(secondaryCalls, indexed ? 1 : 0)
+    assert.deepEqual(reads, [event.seq, alternative.seq])
+    if (indexed) {
+      sessionQuery.searchEvents = async () => ({ session: { ...session, cwd: '/private/boreal' }, items: [alternative] })
+      assert.equal(await search(), undefined)
+      assert.deepEqual(reads, [event.seq, alternative.seq])
+    }
+  }
+})

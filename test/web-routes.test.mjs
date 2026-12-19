@@ -204,9 +204,14 @@ test('asset allowlist and error envelopes prevent file and diagnostic disclosure
   for (const file of ['../plugin.mjs', '%2e%2e%2fplugin.mjs', 'package.json', 'api/other']) {
     assert.equal((await call({ method: 'GET', file })).status, 404)
   }
-  for (const error of [new Error('/private/data'), new LedgerError('evidence_changed', 'secret')]) {
+  for (const [error, status] of [
+    [new Error('/private/data'), 500],
+    [new LedgerError('evidence_changed', 'secret'), 409],
+    [new LedgerError('source_forgotten', 'secret'), 410],
+    [new LedgerError('forget_changed', 'secret'), 409],
+  ]) {
     const res = await call({ dispatch: () => { throw error } })
-    assert.equal(res.status, error.code ? 409 : 500)
+    assert.equal(res.status, status)
     assert.deepEqual(JSON.parse(res.body), { error: error.code ?? 'unavailable' })
   }
 })

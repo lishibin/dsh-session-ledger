@@ -199,9 +199,12 @@ interface SessionLedger {
   listMemories(scope: MemoryScope): Promise<MemoryRecord[]>
   revoke(memoryId: string): Promise<void>
   delete(memoryId: string): Promise<void>
+  previewForget(input: ForgetTarget): Promise<ForgetPreview>
   health(): Promise<LedgerHealth>
 }
 ```
+
+[M8](m8.md) 的 `previewForget()` 返回来源、清除数量、预览有效期和只在 Host 中使用的一次性 `confirm()`。浏览器只持有短期引用。该操作没有注册为模型工具。
 
 `searchEvidence()` 只调用 `ctx.sessionQuery.searchSessions()` / `searchEvents()` 和 `readEvent()`，不直接访问 Session Persistence 或 SQLite 文件。
 
@@ -223,7 +226,7 @@ interface SessionLedger {
 - `candidates`：候选及状态；
 - `memories`：已确认长期记忆；
 - `audit`：确认、撤销、删除等不可变审计元数据；
-- `meta`：schema 版本、迁移标记、插件配置摘要。
+- [`forgotten`](m8.md) 保存已确认的来源屏蔽标记与待恢复操作。
 
 由于 storage-domain 当前不提供跨表事务和二级索引，晋升流程采用幂等 ID、状态检查和补偿扫描：先写入 `CONFIRMED`，再写 Memory，最后更新为 `PROMOTED`；启动时扫描未完成状态并安全补偿，不重复创建记忆。
 
@@ -358,11 +361,12 @@ Memory 使用独立的生命周期转换：`ACTIVE -> REVOKED -> DELETED`，或 
 - 发布 README、安装配置、限制说明和一段可复现演示；
 - 给插件打 `dsh-plugin` topic，并在社区 Discussion 展示结果。
 
-### M5 至 M7
+### M5 至 M8
 
 - [M5](../release/m5.md) 在预览和确认时复核证据，防止确认凭证重放，并约束记忆状态转换。
 - [M6](../release/m6.md) 在 Harness Web 提供搜索、预览、确认、回溯和撤销入口。
 - [M7](m7.md) 是插件 v0.3.0 的核心目标。在真实 Web Host 中执行第 10 节的重启检索验收，分别记录查询、证据生成、端到端响应及进程启动成本。对照少量会话与全部会话发生变更的情况，区分正常重启复用和按会话重新索引。
+- [M8](m8.md) 开始支持由用户明确选择的单条来源遗忘，覆盖关联候选和记忆清理、故障恢复以及重建索引后的屏蔽。
 
 ## 14. 第一版明确不做的决定
 

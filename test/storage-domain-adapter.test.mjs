@@ -6,7 +6,7 @@ import { sessionLedgerDomainSpec } from '../src/domain-spec.mjs'
 import { createStorageDomainAdapter } from '../src/storage-domain-adapter.mjs'
 
 function fakeDomain() {
-  const tables = new Map(['candidates', 'memories', 'audit'].map((name) => [name, new Map()]))
+  const tables = new Map(['candidates', 'memories', 'audit', 'forgotten'].map((name) => [name, new Map()]))
   return {
     name: 'session_ledger',
     table(name) {

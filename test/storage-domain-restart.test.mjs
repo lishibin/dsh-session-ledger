@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { BackendRegistry } from '@deepseek-ai/dsh-storage'
-import { DomainFacility } from '@deepseek-ai/dsh-storage-domain'
+import { defineDomain, DomainFacility } from '@deepseek-ai/dsh-storage-domain'
 import { JsonStorageBackend } from '@deepseek-ai/dsh-storage-json'
 import { sha256 } from '../src/hash.mjs'
 import { sessionLedgerDomainSpec } from '../src/domain-spec.mjs'
@@ -32,7 +32,7 @@ function createSessionQuery() {
   }
 }
 
-async function openRealDomain(root) {
+async function openRealDomain(root, spec = sessionLedgerDomainSpec) {
   const backend = new JsonStorageBackend(root)
   const registry = new BackendRegistry()
   registry.register('json', backend)
@@ -42,7 +42,7 @@ async function openRealDomain(root) {
     logger: { warn() {} },
   }
   const facility = new DomainFacility(ctx, { backend: 'json' })
-  const domain = await facility.open(sessionLedgerDomainSpec)
+  const domain = await facility.open(spec)
   return { backend, domain }
 }
 
@@ -104,6 +104,64 @@ test('real storage domain restores promoted memories after a process restart', a
   } finally {
     if (first) await closeRealDomain(first)
     if (second) await closeRealDomain(second)
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('a three-table v1 domain upgrades in place and finishes an interrupted forget across restarts', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-ledger-forget-'))
+  const { candidates, memories, audit } = sessionLedgerDomainSpec.tables
+  const original = defineDomain({ name: 'session_ledger', version: 1, tables: { candidates, memories, audit } })
+  const workspaceId = 'workspace-a'
+  const search = { workspaceId, query: 'rollback' }
+  let opened
+  async function restart(spec) {
+    if (opened) await closeRealDomain(opened)
+    opened = await openRealDomain(root, spec)
+    return createSessionLedger({
+      store: createStorageDomainAdapter(opened.domain),
+      sessionQuery: createSessionQuery(),
+      confirmationSecret: 'fixture',
+    })
+  }
+  try {
+    const legacy = await restart(original)
+    // Use the old three-table interface when seeding the pre-upgrade profile.
+    const get = legacy.store.get
+    legacy.store.get = (table, key) => table === 'forgotten' ? undefined : get(table, key)
+    const evidence = (await legacy.searchEvidence(search)).items
+    const { id } = await legacy.createCandidate({ workspaceId, proposedText: 'old draft', evidence })
+    const { token } = await legacy.issueConfirmation(id)
+    const memory = await legacy.promote(id, token)
+
+    const upgraded = await restart()
+    assert.deepEqual(await upgraded.listMemories({ workspaceId }), [memory])
+    const review = await upgraded.previewForget({ workspaceId, memoryId: memory.id, sourceIndex: 0 })
+    const remove = upgraded.store.delete
+    upgraded.store.delete = async (table, key) => {
+      if (table === 'candidates') throw new Error('simulated interruption')
+      return remove(table, key)
+    }
+    await assert.rejects(review.confirm(), /simulated interruption/)
+    assert.ok(await upgraded.store.get('forgotten', 'pending'))
+    assert.equal((await upgraded.store.list('memories')).length, 0)
+    assert.equal((await upgraded.store.list('candidates')).length, 1)
+
+    const resumed = await restart()
+    await resumed.recover()
+    assert.equal(await resumed.store.get('forgotten', 'pending'), undefined)
+    assert.equal((await resumed.store.list('forgotten')).length, 1)
+    assert.deepEqual(await resumed.store.list('candidates'), [])
+    assert.deepEqual(await resumed.listMemories({ workspaceId, includeDeleted: true }), [])
+    assert.equal((await resumed.store.list('audit')).length, 3)
+
+    const restored = await restart()
+    assert.deepEqual((await restored.searchEvidence(search)).items, [])
+    await assert.rejects(restored.createCandidate({ workspaceId, proposedText: 'stale', evidence }),
+      { code: 'source_forgotten' })
+    assert.equal((await restored.sessionQuery.readEvent()).text, 'Keep the previous image available for deployment rollback.')
+  } finally {
+    if (opened) await closeRealDomain(opened)
     await rm(root, { recursive: true, force: true })
   }
 })

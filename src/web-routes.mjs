@@ -15,6 +15,7 @@ const errors = new Map([
   ['expired_reference', 410], ['candidate_expired', 410], ['invalid_confirmation', 409],
   ['invalid_state', 409], ['workspace_forbidden', 403], ['evidence_changed', 409],
   ['source_unavailable', 409], ['stale_search', 409],
+  ['source_forgotten', 410], ['forget_changed', 409],
 ])
 const maxBytes = 16 * 1024
 

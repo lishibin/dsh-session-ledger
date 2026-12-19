@@ -37,9 +37,11 @@ async function checkApiClients(entry) {
   }
 }
 
-async function boot({ home, dsh, args, env }, restart) {
+async function boot({ home, dsh, args, env }, phase) {
   const resultPath = join(home, 'probe.json')
-  const child = spawn(dsh, args, { env, stdio: ['ignore', 'pipe', 'pipe'] })
+  const child = spawn(dsh, args, {
+    env: { ...env, LEDGER_SMOKE_PHASE: phase }, stdio: ['ignore', 'pipe', 'pipe'],
+  })
   let output = ''
   let spawnError
   child.on('error', (error) => { spawnError = error })
@@ -54,7 +56,7 @@ async function boot({ home, dsh, args, env }, restart) {
       let probe
       try { probe = JSON.parse(await readFile(resultPath, 'utf8')) } catch {}
       if (match && probe) {
-        if (web && !restart && !(await readFile(join(home, 'seeded'), 'utf8').catch(() => ''))) {
+        if (web && phase === 'fresh' && !(await readFile(join(home, 'seeded'), 'utf8').catch(() => ''))) {
           await delay(250)
           continue
         }
@@ -65,7 +67,8 @@ async function boot({ home, dsh, args, env }, restart) {
         const anon = await fetch(api, { signal: AbortSignal.timeout(5000) })
         assert.ok([401, 403].includes(anon.status), 'Panel requires authenticated browser access')
         if (web) {
-          await web.exercise(match[1], restart)
+          if (phase === 'reindex') assert.equal(probe.originalIndexed, true, 'Original missing from Harness search')
+          await web.exercise(match[1], phase)
           return
         }
         await checkApiClients(match[1])
@@ -106,21 +109,24 @@ await withWebProfile(async profile => {
   await writeFile(probePath, `
 import { writeFile } from 'node:fs/promises'
 export const name = 'ledger-smoke-probe'
-export const inject = ['sessionLedger', 'sessionLedgerConfirmation']
+export const inject = ['sessionLedger', 'sessionLedgerConfirmation', 'sessionQuery']
 export async function apply(ctx) {
   const health = await ctx.sessionLedger.health()
+  const matches = process.env.LEDGER_SMOKE_PHASE === 'reindex'
+    ? await ctx.sessionQuery.searchSessions({ query: 'deployments', limit: 12 }) : undefined
   const memories = await ctx.sessionLedger.listMemories({ workspaceId: 'smoke-workspace' })
   await writeFile(${JSON.stringify(resultPath)}, JSON.stringify({
     storage: health.storage.status,
     confirmation: typeof ctx.sessionLedgerConfirmation.request === 'function',
     memories: memories.length,
+    originalIndexed: matches?.items.some(hit => hit.header.id === 'atlas-release'),
   }))
 }
 `)
   const base = `- insert:\n    - id: ledger-smoke-probe\n      name: ${JSON.stringify(pathToFileURL(probePath).href)}\n`
   await profile.patch(base + (web ? seedPatch : ''))
   if (upgradeFrom) assert.equal(profile.version(), '0.2.0')
-  await boot(profile, false)
+  await boot(profile, 'fresh')
   await rm(resultPath)
   if (upgradeFrom) {
     profile.add(target)
@@ -129,6 +135,11 @@ export async function apply(ctx) {
     console.log('Upgraded the same Web profile from 0.2.0 to ' + manifest.version)
   }
   if (web) await profile.patch(base + web.indexPatch)
-  await boot(profile, true)
+  await boot(profile, 'restart')
+  if (web) {
+    await rm(resultPath)
+    // The SQLite test index is in memory, so a third boot rebuilds it from scratch.
+    await boot(profile, 'reindex')
+  }
   console.log('Host smoke passed: fresh isolated Web profile, no configured secret, ledger services active, HTTP 200, restart successful.')
 }, upgradeFrom || target || undefined)

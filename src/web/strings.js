@@ -20,6 +20,13 @@ const zh = {
   revoke: '撤销', delete: '删除', revokedNotice: '已撤销，这条记忆仍可在“已撤销”中查看。', deletedNotice: '已删除这条记忆。',
   revokeTitle: '撤销这条记忆？', revokeNote: '撤销后它将不再有效，内容和来源仍可查看。此操作无法撤回。',
   deleteTitle: '删除这条记忆？', deleteNote: '将清空这条长期记忆的正文和来源，无法恢复。原会话、候选记录和审计记录会保留。',
+  forget: '忘记来源', forgetTitle: '让账本忘记这条来源？', confirmForget: '确认忘记',
+  forgetImpact: ({ candidates, memories }) => candidates || memories
+    ? '将永久清除 ' + candidates + ' 条候选记录和 ' + memories + ' 条记忆记录。' : '这条消息没有关联的候选记录或记忆。',
+  alreadyCleared: n => '其中 ' + n + ' 条记忆已清空正文，这次会一并移除剩余记录。',
+  multipleSources: '部分记录还引用了其他消息。这些记录会整条清除，其他消息仍可搜索。',
+  forgetNote: '账本将屏蔽这条消息，阻止再次搜索和保存，并保留屏蔽标记和审计记录。Harness 原会话和已导出的文件不受影响。此操作无法撤销。',
+  forgotten: '账本已忘记这条来源。Harness 原会话仍保留。', forgetChanged: '关联记录已变动，请重新核对清除范围。',
   confirmRevoke: '确认撤销', confirmDelete: '确认删除', close: '关闭', loading: '正在读取…',
   noWorkspaces: '还没有可用的工作区', createWorkspace: '在 Harness 侧栏创建工作区后，点击刷新。',
   unavailable: '暂时无法读取账本，请刷新后重试。', unauthorized: '请从已登录的 Harness 工作台重新打开记忆账本。',
@@ -50,6 +57,16 @@ const en = {
   revoke: 'Revoke', delete: 'Delete', revokedNotice: 'Memory revoked. You can still view it under Revoked.', deletedNotice: 'Memory deleted.',
   revokeTitle: 'Revoke this memory?', revokeNote: 'This permanently marks the memory as inactive. You can still see its content and sources.',
   deleteTitle: 'Delete this memory?', deleteNote: 'This permanently clears the memory text and sources. The original session, candidate and audit records remain.',
+  forget: 'Forget source', forgetTitle: 'Forget this source in Session Ledger?', confirmForget: 'Confirm and forget',
+  forgetImpact: ({ candidates: c, memories: m }) => c || m
+    ? 'Ledger will permanently remove ' + c + (c === 1 ? ' candidate record and ' : ' candidate records and ')
+      + m + (m === 1 ? ' memory record.' : ' memory records.')
+    : 'This message has no linked candidates or memories.',
+  alreadyCleared: n => n === 1 ? 'One memory was already cleared. Its remaining record will be removed.'
+    : n + ' memories were already cleared. Their remaining records will be removed.',
+  multipleSources: 'Some records also cite other messages. These records will be removed in full. The other messages stay searchable.',
+  forgetNote: 'Ledger will block this message from future searches and saves. The original Harness session, prior exports, audit records and a block marker will remain. This cannot be undone.',
+  forgotten: 'Source forgotten in Ledger. The original Harness session is intact.', forgetChanged: 'Linked records changed. Review the impact again.',
   confirmRevoke: 'Confirm revocation', confirmDelete: 'Confirm deletion', close: 'Close', loading: 'Loading…',
   noWorkspaces: 'No workspace available', createWorkspace: 'Create a workspace in the Harness sidebar, then refresh.',
   unavailable: 'Could not load the ledger. Refresh and try again.', unauthorized: 'Reopen Session Ledger from a signed-in Harness browser.',

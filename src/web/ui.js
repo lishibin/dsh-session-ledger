@@ -61,6 +61,8 @@ function errorText(error, writing = false) {
     case 'workspace_missing': case 'invalid_input': case 'unauthorized': return t[error.code]
     case 'expired_reference': case 'candidate_expired': case 'invalid_confirmation': case 'stale_search': return t.expired
     case 'workspace_forbidden': case 'evidence_changed': case 'source_unavailable': return t.changed
+    case 'forget_changed': return t.forgetChanged
+    case 'source_forgotten': return t.forgotten
     case 'invalid_state': case 'not_found': return t.outdated
     default: return writing ? t.uncertain : t.unavailable
   }
@@ -104,9 +106,9 @@ function openSession(source) {
   }, 'open')
 }
 
-function quote(source, canOpen = false) {
+function quote(source, target) {
   const row = el('div', 'row', reference(source))
-  if (canOpen) row.append(openSession(source))
+  if (target) row.append(el('div', 'source-actions', openSession(source), forgetButton(target)))
   return el('blockquote', '', el('p', '', source.snippet), row)
 }
 
@@ -182,7 +184,7 @@ function renderResults() {
   for (const item of items) {
     const heading = el('h2', '', icon('chat'), el('bdi', '', item.title || item.sessionId))
     const action = button(t.draft, () => draft(item), 'tinted', 'bookmark')
-    const controls = el('div', 'source-actions', openSession(item), action)
+    const controls = el('div', 'source-actions', openSession(item), forgetButton({ source: item.source }), action)
     content.append(el('article', '', heading, excerpt(item.snippet), el('div', 'row', reference(item), controls)))
   }
   if (next) content.append(button(coverage ? t.older : t.more, () => runSearch(next), 'more'))
@@ -213,7 +215,8 @@ function loadMemories() {
       for (const memory of visible) {
         const meta = el('div', 'meta', el('span', memory.status, t[memory.status]),
           el('strong', '', t[memory.kind]), el('time', '', date(memory.createdAt)))
-        const details = el('details', '', el('summary', '', t.viewSource), ...memory.sources.map(source => quote(source, true)))
+        const details = el('details', '', el('summary', '', t.viewSource),
+          ...memory.sources.map((source, sourceIndex) => quote(source, { memoryId: memory.id, sourceIndex })))
         const actions = el('div', 'actions')
         if (memory.status === 'active') actions.append(button(t.revoke, () => manage(memory, 'revoke')))
         actions.append(button(t.delete, () => manage(memory, 'delete'), 'danger'))
@@ -310,6 +313,43 @@ function review(candidate) {
     switchTo('memories')
     status('#notice', t.saved)
   }, true), cancel)
+}
+
+function forgetButton(target) {
+  const control = button(t.forget, async () => {
+    const current = generation
+    control.disabled = true
+    try {
+      const plan = await request('previewForget', { target })
+      if (generation === current && !dialog.open) reviewForget(plan)
+    } catch (error) {
+      if (generation === current) status('#notice', errorText(error), true)
+    } finally {
+      control.disabled = false
+    }
+  }, 'forget')
+  return control
+}
+
+function reviewForget({ source, counts, multipleSources, review }) {
+  const cancel = () => {
+    dialog.close()
+    // An unreachable Host will also expire this read-only preview.
+    request('cancelForget', { review }).catch(() => {})
+  }
+  const details = [quote(source), el('p', 'impact', t.forgetImpact(counts))]
+  if (counts.cleared) details.push(el('p', 'hint', t.alreadyCleared(counts.cleared)))
+  if (multipleSources) details.push(el('p', 'impact', t.multipleSources))
+  details.push(el('p', 'hint', t.forgetNote))
+  modal(t.forgetTitle, details, t.confirmForget, () => submit(() => request('confirmForget', { review }), () => {
+    dialog.close()
+    if (results) {
+      results.items = results.items.filter(item =>
+        item.sessionId !== source.sessionId || item.eventSeq !== source.eventSeq)
+    }
+    display()
+    status('#notice', t.forgotten)
+  }, true), cancel, true)
 }
 
 function manage(memory, action) {

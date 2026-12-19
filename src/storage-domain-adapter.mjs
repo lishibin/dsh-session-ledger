@@ -1,6 +1,6 @@
 import { LedgerError } from './errors.mjs'
 
-const tableNames = new Set(['candidates', 'memories', 'audit'])
+const tableNames = new Set(['candidates', 'memories', 'audit', 'forgotten'])
 
 function clone(value) {
   return value === undefined ? undefined : structuredClone(value)
@@ -27,8 +27,12 @@ export function createStorageDomainAdapter(domain) {
     async delete(table, key) {
       return getTable(domain, table).delete(String(key))
     },
-    async list(table) {
-      return [...getTable(domain, table).entries()].map(([, value]) => clone(value))
+    async list(table, workspaceId) {
+      const rows = []
+      for (const [, value] of getTable(domain, table).entries()) {
+        if (workspaceId === undefined || value.workspaceId === workspaceId) rows.push(clone(value))
+      }
+      return rows
     },
     // Domain entries are immutable references. In schema v1 only the
     // evidence array and its flat source records need separate copies.

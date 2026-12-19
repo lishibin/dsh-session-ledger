@@ -31,8 +31,10 @@ export class InMemoryLedgerStore {
     return this.#table(table).delete(String(key))
   }
 
-  async list(table) {
-    return [...this.#table(table).values()].map(clone)
+  async list(table, workspaceId) {
+    return [...this.#table(table).values()]
+      .filter(row => workspaceId === undefined || row.workspaceId === workspaceId)
+      .map(clone)
   }
 
   async appendAudit(entry) {
