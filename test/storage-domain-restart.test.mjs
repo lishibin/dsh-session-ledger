@@ -108,6 +108,43 @@ test('real storage domain restores promoted memories after a process restart', a
   }
 })
 
+test('a retained draft can be forgotten after a restart without a saved memory or an original session', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-ledger-draft-'))
+  const workspaceId = 'workspace-a'
+  let opened
+  async function restart(sessionQuery) {
+    if (opened) await closeRealDomain(opened)
+    opened = await openRealDomain(root)
+    return createSessionLedger({
+      store: createStorageDomainAdapter(opened.domain), sessionQuery, confirmationSecret: 'fixture',
+    })
+  }
+  try {
+    const first = await restart(createSessionQuery())
+    const evidence = (await first.searchEvidence({ workspaceId, query: 'rollback' })).items
+    const { id } = await first.createCandidate({ workspaceId, proposedText: 'discarded rule', evidence })
+    await first.dismiss(id)
+    const missing = await restart({
+      searchSessions() { return [] },
+      readEvent() { assert.fail('no original event is available') },
+    })
+    assert.deepEqual((await missing.searchEvidence({ workspaceId, query: 'rollback' })).items, [])
+    assert.deepEqual(await missing.listMemories({ workspaceId }), [])
+    const [item] = (await missing.listCandidateSources({ workspaceId })).items
+    assert.deepEqual(item.source, evidence[0])
+    const plan = await missing.previewForget({ workspaceId, candidateSource: item.locator })
+    assert.deepEqual(await plan.confirm(), { candidates: 1, memories: 0, cleared: 0 })
+
+    const restored = await restart(createSessionQuery())
+    assert.deepEqual((await restored.listCandidateSources({ workspaceId })).items, [])
+    assert.deepEqual((await restored.searchEvidence({ workspaceId, query: 'rollback' })).items, [])
+    await assert.rejects(restored.getCandidate(id), { code: 'not_found' })
+  } finally {
+    if (opened) await closeRealDomain(opened)
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
 test('a three-table v1 domain upgrades in place and finishes an interrupted forget across restarts', async () => {
   const root = await mkdtemp(join(tmpdir(), 'dsh-ledger-forget-'))
   const { candidates, memories, audit } = sessionLedgerDomainSpec.tables

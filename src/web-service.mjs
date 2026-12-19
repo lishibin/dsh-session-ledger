@@ -16,10 +16,12 @@ const command = z.discriminatedUnion('action', [
   z.strictObject({ action: z.literal('confirm'), workspace, review: id }),
   z.strictObject({ action: z.literal('dismiss'), workspace, review: id }),
   z.strictObject({ action: z.literal('memories'), workspace }),
+  z.strictObject({ action: z.literal('candidateSources'), workspace, page: z.number().int().positive().optional() }),
   z.strictObject({
     action: z.literal('previewForget'), workspace,
     target: z.union([
       z.strictObject({ source: id }),
+      z.strictObject({ candidateSource: id }),
       z.strictObject({ memoryId, sourceIndex: z.number().int().nonnegative() }),
     ]),
   }),
@@ -80,6 +82,8 @@ async function readMissingTitles(sessionQuery, items, workspaceId, titles) {
 
 export function createWebService({ ledger, workspaceRegistry, sessionQuery, now = Date.now }) {
   const sources = references(now, 512)
+  // Retained excerpts are for removal only. Never accept them as search hits.
+  const candidateSources = references(now, 512)
   const pages = references(now, 64)
   const reviews = references(now, 64)
   const forgetReviews = references(now, 64)
@@ -143,8 +147,19 @@ export function createWebService({ ledger, workspaceRegistry, sessionQuery, now 
         const items = await ledger.listMemories({ workspaceId, includeRevoked: true })
         return { items: items.map(memoryView).sort((a, b) => b.createdAt.localeCompare(a.createdAt)) }
       }
+      case 'candidateSources': {
+        const { items, page, pages, total } = await ledger.listCandidateSources({ workspaceId, page: data.page })
+        return {
+          page, pages, total,
+          items: items.map(({ locator, source, counts }) => ({
+            ...sourceView(source), counts, candidateSource: candidateSources.put(scope, locator),
+          })),
+        }
+      }
       case 'previewForget': {
-        const target = data.target.source ? { source: sources.get(scope, data.target.source) } : data.target
+        let target = data.target
+        if (target.source) target = { source: sources.get(scope, target.source) }
+        else if (target.candidateSource) target = { candidateSource: candidateSources.get(scope, target.candidateSource) }
         const { source, counts, multipleSources, confirm, expires } = await ledger.previewForget({ workspaceId, ...target })
         const review = forgetReviews.put(scope, { key: sourceKey(source), confirm }, expires)
         return { review, expires, counts, multipleSources, source: sourceView(source) }
@@ -155,6 +170,7 @@ export function createWebService({ ledger, workspaceRegistry, sessionQuery, now 
         if (data.action === 'cancelForget') return { status: 'canceled' }
         const counts = await confirm()
         sources.discard(item => sourceKey(item) === key)
+        candidateSources.discard(item => item.key === key)
         reviews.discard(item => item.key === key)
         forgetReviews.discard(item => item.key === key)
         return { status: 'forgotten', counts }
