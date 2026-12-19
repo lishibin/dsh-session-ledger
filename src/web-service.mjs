@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { z } from 'zod'
 import { LedgerError } from './errors.mjs'
+import { sourceKey } from './forgetting.mjs'
 import { limitText, redactSensitiveText } from './redact.mjs'
 
 const workspace = z.string().min(1).max(256)
@@ -15,6 +16,15 @@ const command = z.discriminatedUnion('action', [
   z.strictObject({ action: z.literal('confirm'), workspace, review: id }),
   z.strictObject({ action: z.literal('dismiss'), workspace, review: id }),
   z.strictObject({ action: z.literal('memories'), workspace }),
+  z.strictObject({
+    action: z.literal('previewForget'), workspace,
+    target: z.union([
+      z.strictObject({ source: id }),
+      z.strictObject({ memoryId, sourceIndex: z.number().int().nonnegative() }),
+    ]),
+  }),
+  z.strictObject({ action: z.literal('confirmForget'), workspace, review: id }),
+  z.strictObject({ action: z.literal('cancelForget'), workspace, review: id }),
   z.strictObject({ action: z.literal('revoke'), workspace, memoryId }),
   z.strictObject({ action: z.literal('delete'), workspace, memoryId }),
 ])
@@ -29,6 +39,9 @@ function references(now, capacity) {
       while (values.size >= capacity) values.delete(values.keys().next().value)
       values.set(key, { scope, value, expires })
       return key
+    },
+    discard(matches) {
+      for (const [key, entry] of values) if (matches(entry.value)) values.delete(key)
     },
     get(scope, key, consume = false) {
       const entry = values.get(key)
@@ -69,6 +82,7 @@ export function createWebService({ ledger, workspaceRegistry, sessionQuery, now 
   const sources = references(now, 512)
   const pages = references(now, 64)
   const reviews = references(now, 64)
+  const forgetReviews = references(now, 64)
   return async function dispatch(input, webSession) {
     const parsed = command.safeParse(input)
     if (!parsed.success) throw new LedgerError('invalid_input', 'Invalid request')
@@ -91,8 +105,9 @@ export function createWebService({ ledger, workspaceRegistry, sessionQuery, now 
           onSessionTitle: (id, title) => titles.set(id, title),
         })
         await readMissingTitles(sessionQuery, result.items, workspaceId, titles)
+        const visible = await ledger.visibleEvidence(result.items)
         return {
-          items: result.items.map(item => ({
+          items: visible.map(item => ({
             ...sourceView(item),
             title: displayTitle(titles.get(item.sessionId)),
             source: sources.put(scope, item),
@@ -106,7 +121,9 @@ export function createWebService({ ledger, workspaceRegistry, sessionQuery, now 
         const candidate = await ledger.createCandidate({ workspaceId, evidence, proposedText: data.text })
         const issued = await ledger.issueConfirmation(candidate.id)
         const expires = Math.min(Date.parse(issued.expiresAt), now() + 10 * 60_000)
-        const review = reviews.put(scope, { id: candidate.id, token: issued.token, kind: data.kind }, expires)
+        const review = reviews.put(scope, {
+          id: candidate.id, token: issued.token, kind: data.kind, key: sourceKey(evidence[0]),
+        }, expires)
         return {
           review, expires, kind: data.kind, text: issued.candidate.proposedText,
           sources: issued.candidate.evidence.map(sourceView),
@@ -125,6 +142,22 @@ export function createWebService({ ledger, workspaceRegistry, sessionQuery, now 
       case 'memories': {
         const items = await ledger.listMemories({ workspaceId, includeRevoked: true })
         return { items: items.map(memoryView).sort((a, b) => b.createdAt.localeCompare(a.createdAt)) }
+      }
+      case 'previewForget': {
+        const target = data.target.source ? { source: sources.get(scope, data.target.source) } : data.target
+        const { source, counts, multipleSources, confirm, expires } = await ledger.previewForget({ workspaceId, ...target })
+        const review = forgetReviews.put(scope, { key: sourceKey(source), confirm }, expires)
+        return { review, expires, counts, multipleSources, source: sourceView(source) }
+      }
+      case 'cancelForget':
+      case 'confirmForget': {
+        const { key, confirm } = forgetReviews.get(scope, data.review, true)
+        if (data.action === 'cancelForget') return { status: 'canceled' }
+        const counts = await confirm()
+        sources.discard(item => sourceKey(item) === key)
+        reviews.discard(item => item.key === key)
+        forgetReviews.discard(item => item.key === key)
+        return { status: 'forgotten', counts }
       }
       case 'revoke':
       case 'delete': {

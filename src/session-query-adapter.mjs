@@ -10,10 +10,29 @@ function isoTime(value) {
 }
 
 const messages = { kind: 'type', values: ['user/message', 'assistant/message'] }
+const alternativesLimit = 12
+
+async function firstVisible(matches, sessionId, isHidden) {
+  for (const match of matches) {
+    if (!isHidden || !await isHidden(sessionId, match.seq)) return match
+  }
+}
+
+async function searchPage(sessionQuery, request) {
+  try {
+    return await sessionQuery.searchSessions(request)
+  } catch (error) {
+    // Opening a Web profile may create a new session during the first index
+    // snapshot. Retry that read once. Never replay cursor or storage I/O errors.
+    if (!request.eventFilters || request.cursor !== undefined
+      || error?.code !== 'SESSION_QUERY_PERSISTENCE_FAILED' || error.cause !== undefined) throw error
+    return sessionQuery.searchSessions(request)
+  }
+}
 
 // listSessions is newest first. Only an explicit Web search may opt into
 // scanning, and each click reads at most one page of scoped sessions.
-async function scanMessages(sessionQuery, workspaceId, query, limit, cursor) {
+async function scanMessages(sessionQuery, workspaceId, query, limit, cursor, isHidden) {
   if (typeof sessionQuery.listSessions !== 'function') {
     throw new LedgerError('session_query_unavailable', 'ctx.sessionQuery.listSessions is required for a scoped scan')
   }
@@ -28,7 +47,7 @@ async function scanMessages(sessionQuery, workspaceId, query, limit, cursor) {
   const items = []
   for (const sessionId of batch) {
     const matches = await sessionQuery.filterEvents(sessionId, [messages, { kind: 'text', text: query }])
-    const latest = matches.at(-1)
+    const latest = await firstVisible(matches.slice(-alternativesLimit).reverse(), sessionId, isHidden)
     if (latest) items.push({ sessionId, eventSeq: latest.seq })
   }
   const scanned = start + batch.length
@@ -95,12 +114,12 @@ export function createHarnessSessionQueryAdapter(sessionQuery, { extractText = d
   }
 
   return {
-    async searchSessions({ query, limit = 20, workspaceId, cursor, messagesOnly = false }) {
-      if (messagesOnly && cursor?.snapshot) return scanMessages(sessionQuery, workspaceId, query, limit, cursor)
+    async searchSessions({ query, limit = 20, workspaceId, cursor, messagesOnly = false, isHidden }) {
+      if (messagesOnly && cursor?.snapshot) return scanMessages(sessionQuery, workspaceId, query, limit, cursor, isHidden)
       const values = workspaceId === 'unscoped' ? [null, workspaceId] : [workspaceId]
       let page
       try {
-        page = await sessionQuery.searchSessions({
+        page = await searchPage(sessionQuery, {
           query,
           limit,
           ...(cursor === undefined ? {} : { cursor }),
@@ -110,23 +129,32 @@ export function createHarnessSessionQueryAdapter(sessionQuery, { extractText = d
       } catch (error) {
         if (messagesOnly && !cursor && error?.code === 'SESSION_QUERY_SEARCH_DISABLED'
           && typeof sessionQuery.filterEvents === 'function') {
-          return scanMessages(sessionQuery, workspaceId, query, limit)
+          return scanMessages(sessionQuery, workspaceId, query, limit, cursor, isHidden)
         }
         if (['SESSION_QUERY_STALE_CURSOR', 'SESSION_QUERY_INVALID_CURSOR', 'SESSION_QUERY_INDEX_FAILED'].includes(error?.code)) {
           degraded = { code: error.code, reason: error.message }
         }
         throw error
       }
-      return {
-        items: page.items.map((hit) => ({
-          workspaceId: workspaceKey(hit.header),
-          sessionId: hit.header.id,
-          eventSeq: hit.bestMatch.seq,
-          timestamp: isoTime(hit.bestMatch.time),
-          snippet: hit.bestMatch.snippet,
-        })),
-        nextCursor: page.nextCursor,
+      const items = []
+      for (const { header, bestMatch } of page.items) {
+        if (workspaceKey(header) !== workspaceId) continue
+        const sessionId = header.id
+        let match = bestMatch
+        if (messagesOnly && isHidden && await isHidden(sessionId, match.seq)) {
+          // Grouped search returns one event per session. Only a suppressed
+          // winner needs an extra bounded lookup in the same indexed session.
+          if (typeof sessionQuery.searchEvents !== 'function') continue
+          const alternatives = await sessionQuery.searchEvents({
+            sessionId, query, filters: [messages], limit: alternativesLimit,
+          })
+          if (alternatives.session?.id !== sessionId || workspaceKey(alternatives.session) !== workspaceId) continue
+          match = await firstVisible(alternatives.items, sessionId, isHidden)
+          if (!match) continue
+        }
+        items.push({ workspaceId, sessionId, eventSeq: match.seq, timestamp: isoTime(match.time), snippet: match.snippet })
       }
+      return { items, nextCursor: page.nextCursor }
     },
     async readEvent(request) {
       const { workspaceId } = request

@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import { LedgerError } from './errors.mjs'
+import { commitForget, planForget, resumeForgetting, sourceKey } from './forgetting.mjs'
 import { canonicalEvidence, evidenceHash, hmacSha256, safeEqual, sha256 } from './hash.mjs'
 import { evidenceExcerpt, limitText, redactSensitiveText } from './redact.mjs'
 import { transitionCandidate, transitionMemory } from './state-machine.mjs'
@@ -60,7 +61,7 @@ function assertWorkspace(workspaceId) {
 }
 
 export class SessionLedger {
-  #locks = new Map()
+  #tail = Promise.resolve()
 
   constructor({ store, sessionQuery, confirmationSecret, now = Date.now, candidateTtlMs = defaultCandidateTtlMs }) {
     if (!store || typeof store.get !== 'function' || typeof store.put !== 'function') {
@@ -96,15 +97,20 @@ export class SessionLedger {
     if (!Number.isInteger(limit) || limit < 1 || limit > 100) {
       throw new LedgerError('invalid_input', 'limit must be an integer between 1 and 100')
     }
+    await this.recover()
     const response = await this.sessionQuery.searchSessions({
       query, limit, workspaceId,
       ...(cursor !== undefined ? { cursor } : {}),
-      ...(messagesOnly ? { messagesOnly } : {}),
+      ...(messagesOnly ? {
+        messagesOnly,
+        isHidden: async (sessionId, eventSeq) =>
+          Boolean(await this.store.get('forgotten', sourceKey({ workspaceId, sessionId, eventSeq }))),
+      } : {}),
     })
     const evidence = []
     for (const rawHit of asArray(response)) {
       const hit = normalizeHit(rawHit, workspaceId)
-      if (!hit || hit.workspaceId !== workspaceId) continue
+      if (!hit || hit.workspaceId !== workspaceId || await this.store.get('forgotten', sourceKey(hit))) continue
       const rawEvent = await this.sessionQuery.readEvent({
         sessionId: hit.sessionId, seq: hit.eventSeq, workspaceId, forSearch: true, onSessionTitle,
       })
@@ -134,7 +140,7 @@ export class SessionLedger {
       if (evidence.length >= limit) break
     }
     return {
-      query, workspaceId, items: evidence,
+      query, workspaceId, items: await this.visibleEvidence(evidence),
       ...(response?.nextCursor !== undefined ? { nextCursor: response.nextCursor } : {}),
       ...(response?.coverage ? { coverage: response.coverage } : {}),
     }
@@ -147,7 +153,7 @@ export class SessionLedger {
   }
 
   async getCandidate(candidateId) {
-    return structuredClone(await this.#getCandidate(candidateId))
+    return this.#serialize(async () => structuredClone(await this.#getCandidate(candidateId)))
   }
 
   async #assertCandidateNotExpired(candidate) {
@@ -159,7 +165,11 @@ export class SessionLedger {
     }
   }
 
-  async createCandidate({ workspaceId, proposedText, evidence, expiresAt = undefined }) {
+  createCandidate(input) {
+    return this.#serialize(() => this.#createCandidate(input))
+  }
+
+  async #createCandidate({ workspaceId, proposedText, evidence, expiresAt = undefined }) {
     assertWorkspace(workspaceId)
     assertNonEmpty(proposedText, 'proposedText')
     if (!Array.isArray(evidence) || evidence.length === 0) {
@@ -201,7 +211,11 @@ export class SessionLedger {
     return structuredClone(candidate)
   }
 
-  async issueConfirmation(candidateId) {
+  issueConfirmation(candidateId) {
+    return this.#serialize(() => this.#issueConfirmation(candidateId))
+  }
+
+  async #issueConfirmation(candidateId) {
     const candidate = await this.#getCandidate(candidateId)
     await this.#assertCandidateNotExpired(candidate)
     if (!['discovered', 'presented'].includes(candidate.state)) {
@@ -256,6 +270,9 @@ export class SessionLedger {
 
   async #verifyEvidence(candidate) {
     for (const item of candidate.evidence) {
+      if (await this.store.get('forgotten', sourceKey(item))) {
+        throw new LedgerError('source_forgotten', 'This source has been forgotten')
+      }
       const rawEvent = await this.sessionQuery.readEvent({
         sessionId: item.sessionId,
         seq: item.eventSeq,
@@ -345,25 +362,72 @@ export class SessionLedger {
     return structuredClone(memory)
   }
 
-  async #serialize(key, operation) {
-    const previous = this.#locks.get(key) ?? Promise.resolve()
-    let release
-    const current = new Promise((resolve) => { release = resolve })
-    this.#locks.set(key, current)
-    try {
-      await previous
-      return await operation()
-    } finally {
-      release()
-      if (this.#locks.get(key) === current) this.#locks.delete(key)
-    }
+  // Forgetting affects multiple candidates and memories at once. Sequence
+  // mutations and snapshots, leaving Host searches outside this queue.
+  #serialize(operation) {
+    const result = this.#tail.then(async () => {
+      await resumeForgetting(this.store)
+      return operation()
+    })
+    this.#tail = result.then(() => {}, () => {})
+    return result
+  }
+
+  recover() {
+    return this.#serialize(() => {})
+  }
+
+  // A forget may have completed while the Host was fetching events or titles.
+  visibleEvidence(items) {
+    return this.#serialize(async () => {
+      const visible = []
+      for (const item of items) {
+        if (!await this.store.get('forgotten', sourceKey(item))) visible.push(item)
+      }
+      return visible
+    })
+  }
+
+  previewForget({ workspaceId, source, memoryId, sourceIndex }) {
+    return this.#serialize(async () => {
+      assertWorkspace(workspaceId)
+      if (memoryId !== undefined) {
+        const memory = await this.#getMemory(memoryId, workspaceId)
+        source = memory.evidence[sourceIndex]
+      }
+      if (!source || typeof source.sessionId !== 'string' || !source.sessionId
+        || !Number.isSafeInteger(source.eventSeq) || source.eventSeq < 0) {
+        throw new LedgerError('invalid_input', 'Select a valid source')
+      }
+      if (source.workspaceId !== workspaceId) {
+        throw new LedgerError('workspace_forbidden', 'Source belongs to another workspace')
+      }
+      const id = sourceKey(source)
+      const { counts, multipleSources, fingerprint } = await planForget(this.store, workspaceId, id)
+      const expires = this.now() + 5 * 60_000
+      let used = false
+      // Hold only the key and impact digest for the second step. Nothing
+      // from the browser can substitute a new target at confirmation time.
+      const confirm = () => this.#serialize(async () => {
+        if (used || this.now() >= expires) {
+          throw new LedgerError('expired_reference', 'Forget review expired')
+        }
+        used = true
+        return commitForget(this.store, workspaceId, id, fingerprint, nowIso(this.now))
+      })
+      return { source: structuredClone(source), counts, multipleSources, expires, confirm }
+    })
   }
 
   async promote(candidateId, token, options = {}) {
-    return this.#serialize(candidateId, () => this.#promote(candidateId, token, options))
+    return this.#serialize(() => this.#promote(candidateId, token, options))
   }
 
-  async dismiss(candidateId) {
+  dismiss(candidateId) {
+    return this.#serialize(() => this.#dismiss(candidateId))
+  }
+
+  async #dismiss(candidateId) {
     const candidate = await this.#getCandidate(candidateId)
     await this.#assertCandidateNotExpired(candidate)
     if (candidate.state === 'dismissed') return structuredClone(candidate)
@@ -376,7 +440,11 @@ export class SessionLedger {
     return structuredClone(dismissed)
   }
 
-  async listMemories({ workspaceId, includeRevoked = true, includeDeleted = false } = {}) {
+  listMemories(options) {
+    return this.#serialize(() => this.#listMemories(options))
+  }
+
+  async #listMemories({ workspaceId, includeRevoked = true, includeDeleted = false } = {}) {
     assertWorkspace(workspaceId)
     const scoped = typeof this.store.listMemorySnapshots === 'function'
     const records = scoped ? await this.store.listMemorySnapshots(workspaceId)
@@ -398,7 +466,7 @@ export class SessionLedger {
   }
 
   async revoke(memoryId, { workspaceId } = {}) {
-    return this.#serialize(memoryId, () => this.#revoke(memoryId, workspaceId))
+    return this.#serialize(() => this.#revoke(memoryId, workspaceId))
   }
 
   async #revoke(memoryId, workspaceId) {
@@ -416,7 +484,7 @@ export class SessionLedger {
   }
 
   async delete(memoryId, { workspaceId } = {}) {
-    return this.#serialize(memoryId, () => this.#delete(memoryId, workspaceId))
+    return this.#serialize(() => this.#delete(memoryId, workspaceId))
   }
 
   async #delete(memoryId, workspaceId) {

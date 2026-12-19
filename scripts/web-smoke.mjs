@@ -34,7 +34,8 @@ export function launchBrowser() {
   return chromium.launch({ headless: true, executablePath: process.env.DSH_CHROME_PATH || undefined })
 }
 
-export async function exercise(url, restart) {
+export async function exercise(url, phase) {
+  const restart = phase !== 'fresh'
   const browser = await launchBrowser()
   const page = await browser.newPage({
     locale: restart ? 'en-US' : 'zh-CN', viewport: { width: 1280, height: 820 }, colorScheme: restart ? 'dark' : 'light',
@@ -55,6 +56,20 @@ export async function exercise(url, restart) {
     stage = 'workspace selection'
     await select.selectOption({ label: 'Atlas' })
     await visible('.empty')
+    if (phase === 'reindex') {
+      stage = 'verifying the block after rebuilding the Host index'
+      await panel.locator('#query').fill('deployments')
+      await click('#search button')
+      await visible('.summary')
+      assert.match(await panel.locator('.summary').innerText(), /Most relevant first|按相关度排序/)
+      assert.equal(await panel.locator('article').count(), 0)
+      await click('#memories')
+      await visible('.filters')
+      assert.equal(await panel.locator('article').count(), 0)
+      assert.ok(!errors.some(message => message.startsWith('Ledger HTTP ')), 'Ledger route failed')
+      console.log('Web reindex passed: Harness still finds the event, Ledger hides it and the memory stays gone.')
+      return
+    }
     await snapshot(page, restart ? 'restart' : 'home')
     if (!restart) {
       stage = 'empty results'
@@ -83,6 +98,15 @@ export async function exercise(url, restart) {
       await frame.evaluate(node => { node.style.width = '360px' })
       assert.equal(await panel.locator('html').evaluate(html => html.scrollWidth <= html.clientWidth), true)
       await snapshot(page, 'narrow')
+      if (!process.env.LEDGER_UPGRADE_FROM) {
+        stage = 'canceling a narrow source review with no linked records'
+        await click('article .forget')
+        await visible('dialog .impact')
+        assert.equal(await panel.locator('dialog').evaluate(node => node.scrollWidth <= node.clientWidth), true)
+        await snapshot(page, 'forget-narrow')
+        await click('footer button:first-child')
+        await panel.locator('dialog').waitFor({ state: 'hidden' })
+      }
       await frame.evaluate(node => { node.style.width = '100%' })
       stage = 'canceling a preview'
       await click('.tinted')
@@ -113,6 +137,15 @@ export async function exercise(url, restart) {
     assert.match(await panel.locator('article blockquote').innerText(), /atlas-release/)
     await panel.locator('dialog blockquote').waitFor({ state: 'detached' })
     await snapshot(page, restart ? 'restored' : 'saved')
+    if (!restart && !process.env.LEDGER_UPGRADE_FROM) {
+      stage = 'reviewing source removal in the current locale'
+      await click('article blockquote .forget')
+      await visible('dialog .impact')
+      await snapshot(page, 'forget-zh')
+      await click('footer button:first-child')
+      await panel.locator('dialog').waitFor({ state: 'hidden' })
+      assert.equal(await panel.locator('article .text').innerText(), memory)
+    }
     stage = 'checking workspace isolation'
     await select.selectOption({ label: 'Boreal' })
     await visible('.filters')
@@ -126,6 +159,16 @@ export async function exercise(url, restart) {
       await page.getByText(/For Atlas deployments, keep the previous image/).first().waitFor()
       await snapshot(page, 'original')
     } else {
+      stage = 'canceling a source forget from a saved memory'
+      await click('summary')
+      await click('blockquote .forget')
+      await visible('dialog .impact')
+      assert.match(await panel.locator('dialog blockquote').innerText(), /atlas-release/)
+      assert.equal(await panel.locator('footer button:first-child').evaluate(node => node === document.activeElement), true)
+      await snapshot(page, 'forget-review')
+      await page.keyboard.press('Escape')
+      await panel.locator('dialog').waitFor({ state: 'hidden' })
+      await visible('article .active')
       stage = 'revoking'
       await click('.actions button:first-child')
       await click('footer button:first-child')
@@ -144,9 +187,29 @@ export async function exercise(url, restart) {
       await click('.refresh')
       await visible('.filters')
       assert.equal(await panel.locator('article').count(), 0)
+      stage = 'forgetting a source after ordinary deletion'
+      await click('#sessions')
+      await panel.locator('#query').fill('deployments')
+      await click('#search button')
+      await click('article .forget')
+      await visible('dialog .impact')
+      assert.match(await panel.locator('dialog .impact').innerText(), /2.*1/)
+      assert.match(await panel.locator('dialog .hint').first().innerText(), /already cleared|已清空/)
+      await snapshot(page, 'forget-cleared')
+      await click('footer .destructive')
+      await visible('#notice')
+      await visible('.empty')
+      await click('#search button')
+      await visible('.summary')
+      assert.equal(await panel.locator('article').count(), 0)
+      await select.selectOption({ label: 'Boreal' })
+      await panel.locator('#query').fill('deployments')
+      await click('#search button')
+      await visible('article')
+      assert.match(await panel.locator('article').first().innerText(), /Boreal/i)
     }
     assert.ok(!errors.some(message => message.startsWith('Ledger HTTP ')), 'Ledger route failed')
-    console.log(restart ? 'Web restart passed: index search, restored source, revoke and delete.'
+    console.log(restart ? 'Web restart passed: index search, restored source, revoke, delete and scoped forgetting.'
       : 'Web first boot passed: scoped scan, cancel, explicit save, isolation and original session navigation.')
   } catch (error) {
     await snapshot(page, 'failed').catch(() => {})

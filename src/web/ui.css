@@ -101,6 +101,9 @@ mark { border-radius: 3px; background: var(--mark); color: inherit }
 .source-actions { display: flex; gap: 8px; flex-wrap: wrap }
 .open { border: 0; background: transparent; padding-inline: 8px; color: var(--accent) }
 .open:hover { text-decoration: underline }
+.forget { border: 0; background: transparent; color: var(--sub); padding-inline: 8px }
+.forget:hover, .forget:focus-visible { color: var(--red); background: var(--pink) }
+.impact { margin-top: 16px; font-weight: 600 }
 .filters { gap: 4px; margin-bottom: 16px; flex-wrap: wrap }
 .filters button, .actions button { border: none; font-size: 13px; padding: 6px 12px }
 .refresh { margin-left: auto; color: var(--sub) }
@@ -142,5 +145,6 @@ footer { margin-top: 22px }
   .row { align-items: flex-start; flex-direction: column }
   .ref { flex: auto }
   .row button, .source-actions { align-self: flex-end }
+  .source-actions { max-width: 100%; justify-content: flex-end; gap: 4px }
   .filters button { padding: 6px 9px }
 }

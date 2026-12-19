@@ -50,6 +50,12 @@ const memorySchema = z.object({
   schemaVersion: z.literal(1),
 })
 
+const forgottenSchema = z.strictObject({
+  schemaVersion: z.literal(1),
+  id: z.string().regex(/^[a-f0-9]{64}$/),
+  createdAt: z.string(),
+})
+
 const auditSchema = z.object({
   id: z.string(),
   action: z.string(),
@@ -69,5 +75,6 @@ export const sessionLedgerDomainSpec = defineDomain({
     candidates: domainTable(candidateSchema),
     memories: domainTable(memorySchema),
     audit: domainTable(auditSchema),
+    forgotten: domainTable(forgottenSchema),
   },
 })

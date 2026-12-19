@@ -35,6 +35,12 @@ export async function apply(ctx, config) {
     confirmationSecret: resolveConfirmationSecret(config.confirmationSecret),
     candidateTtlMs: config.candidateTtlMs,
   })
+  try {
+    await ledger.recover()
+  } catch (error) {
+    await domain.close()
+    throw error
+  }
   const confirmation = createSessionLedgerConfirmationService({ ledger, userQuestions: ctx.userQuestions })
   ctx.provide('sessionLedger', ledger)
   ctx.provide('sessionLedgerConfirmation', confirmation)
