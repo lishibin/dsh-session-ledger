@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import { LedgerError } from './errors.mjs'
-import { commitForget, planForget, resumeForgetting, sourceKey } from './forgetting.mjs'
+import { candidateSourcePage, commitForget, planForget, resumeForgetting, sourceKey } from './forgetting.mjs'
 import { canonicalEvidence, evidenceHash, hmacSha256, safeEqual, sha256 } from './hash.mjs'
 import { evidenceExcerpt, limitText, redactSensitiveText } from './redact.mjs'
 import { transitionCandidate, transitionMemory } from './state-machine.mjs'
@@ -388,10 +388,33 @@ export class SessionLedger {
     })
   }
 
-  previewForget({ workspaceId, source, memoryId, sourceIndex }) {
+  listCandidateSources({ workspaceId, page = 1, limit = 12 }) {
+    return this.#serialize(() => {
+      assertWorkspace(workspaceId)
+      if (!Number.isSafeInteger(page) || page < 1 || !Number.isInteger(limit) || limit < 1 || limit > 100) {
+        throw new LedgerError('invalid_input', 'Select a positive page and a limit between 1 and 100')
+      }
+      return candidateSourcePage(this.store, workspaceId, page, limit)
+    })
+  }
+
+  previewForget({ workspaceId, source, memoryId, sourceIndex, candidateSource }) {
     return this.#serialize(async () => {
       assertWorkspace(workspaceId)
-      if (memoryId !== undefined) {
+      if (candidateSource !== undefined) {
+        if (!candidateSource?.candidateId || !Number.isSafeInteger(candidateSource.index) || candidateSource.index < 0) {
+          throw new LedgerError('invalid_input', 'Select a draft source')
+        }
+        // Another forget can remove the entire multi-source draft. Never
+        // redirect its old reference to the row now occupying a page position.
+        const { candidateId, index, key } = candidateSource
+        const candidate = await this.store.get(candidateTable, candidateId)
+        source = candidate?.evidence[index]
+        if (candidate?.workspaceId !== workspaceId || !source || sourceKey(source) !== key) {
+          throw new LedgerError('expired_reference', 'Refresh the draft sources')
+        }
+        source = { ...source, eventSeq: Number(source.eventSeq) }
+      } else if (memoryId !== undefined) {
         const memory = await this.#getMemory(memoryId, workspaceId)
         source = memory.evidence[sourceIndex]
       }

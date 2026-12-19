@@ -87,6 +87,44 @@ test('forget removes whole linked records in every state, keeps unrelated source
   assert.equal((await search(other)).items.length, 2)
 })
 
+test('draft sources group by event, use the latest excerpt and count distinct records only in this workspace', async () => {
+  const { search, ledger, draft, save, events, tick, store } = fixture()
+  const { items: [first, second] } = await search()
+  await save([(await search(other)).items[0]])
+  const revoked = await save([first, first, second])
+  await ledger.revoke(revoked.id)
+  const deleted = await save([first])
+  await ledger.delete(deleted.id)
+  const expired = await draft([first])
+  tick(86_400_000)
+  await assert.rejects(ledger.issueConfirmation(expired.id), { code: 'candidate_expired' })
+  events[0].text = 'new source text'
+  const [latest] = (await search()).items
+  await ledger.dismiss((await draft([latest, latest])).id)
+
+  // A minimal store can ignore the optional workspace filter.
+  const list = store.list.bind(store)
+  store.list = table => list(table)
+  const { items, total } = await ledger.listCandidateSources({ workspaceId })
+  assert.equal(total, 2)
+  assert.deepEqual(items.map(item => item.source), [latest, second])
+  assert.deepEqual(items.map(item => item.counts), [
+    { candidates: 4, memories: 2, cleared: 1 }, { candidates: 1, memories: 1, cleared: 0 },
+  ])
+  const target = { workspaceId, candidateSource: items[1].locator }
+  await assert.rejects(ledger.previewForget({ ...target, workspaceId: other }), { code: 'expired_reference' })
+  await assert.rejects(ledger.previewForget({ ...target, candidateSource: { ...target.candidateSource, index: 0 } }),
+    { code: 'expired_reference' })
+  const plan = await ledger.previewForget({ workspaceId, candidateSource: items[0].locator })
+  assert.deepEqual(plan.counts, items[0].counts)
+  assert.equal(plan.multipleSources, true)
+  await plan.confirm()
+  await assert.rejects(ledger.previewForget(target), { code: 'expired_reference' })
+  assert.equal((await ledger.listCandidateSources({ workspaceId })).total, 0)
+  assert.equal((await ledger.listCandidateSources({ workspaceId: other })).total, 1)
+  assert.deepEqual((await search()).items, [second])
+})
+
 test('review scope, age and affected records are checked before any destructive write', async () => {
   const { search, ledger, draft, tick, store } = fixture()
   const [source] = (await search()).items
@@ -131,7 +169,9 @@ test('interrupted cleanup blocks reads, then resumes before the next operation',
   assert.equal((await store.list('candidates')).length, 1)
   await assert.rejects(ledger.getCandidate(memory.sourceCandidateId), /storage error/)
   await assert.rejects(search(), /storage error/)
+  await assert.rejects(ledger.listCandidateSources({ workspaceId }), /storage error/)
   store.delete = remove
+  assert.deepEqual((await ledger.listCandidateSources({ workspaceId })).items, [])
   await assert.rejects(ledger.getCandidate(memory.sourceCandidateId), { code: 'not_found' })
   assert.equal(await store.get('forgotten', 'pending'), undefined)
   assert.equal((await search()).items.length, 1)

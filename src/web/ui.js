@@ -5,6 +5,7 @@ const workspace = $('#workspace')
 const search = $('#search')
 const query = $('#query')
 const content = $('#content')
+const tabs = document.querySelectorAll('nav button')
 const dialog = $('dialog')
 const footer = $('footer')
 const icons = {
@@ -57,6 +58,7 @@ function status(target, text, isError = false) {
 }
 
 function errorText(error, writing = false) {
+  if (view === 'candidateSources' && error.code === 'expired_reference') return t.reloadSources
   switch (error.code) {
     case 'workspace_missing': case 'invalid_input': case 'unauthorized': return t[error.code]
     case 'expired_reference': case 'candidate_expired': case 'invalid_confirmation': case 'stale_search': return t.expired
@@ -116,17 +118,20 @@ let view = 'sessions'
 let generation = 0
 let results
 let filter = 'all'
+let sourcePage = 1
 
 function display() {
   generation++
   status('#notice')
   search.hidden = view !== 'sessions' || !workspace.value
-  for (const key of ['sessions', 'memories']) {
-    $('#' + key).setAttribute('aria-pressed', String(key === view))
-    $('#' + key).disabled = !workspace.value
+  for (const tab of tabs) {
+    tab.setAttribute('aria-pressed', String(tab.id === view))
+    tab.disabled = !workspace.value
   }
   if (!workspace.value) {
     content.replaceChildren(empty('folder', t.noWorkspaces, t.createWorkspace, button(t.refresh, init)))
+  } else if (view === 'candidateSources') {
+    loadCandidateSources(sourcePage)
   } else if (view === 'memories') {
     loadMemories()
   } else if (results) {
@@ -188,6 +193,41 @@ function renderResults() {
     content.append(el('article', '', heading, excerpt(item.snippet), el('div', 'row', reference(item), controls)))
   }
   if (next) content.append(button(coverage ? t.older : t.more, () => runSearch(next), 'more'))
+}
+
+function loadCandidateSources(page, moveFocus = false) {
+  load('candidateSources', { page }, result => {
+    sourcePage = result.page
+    const heading = el('h2', '', t.sourceCount(result.total))
+    const refresh = button(t.refresh, display, 'refresh', 'refresh')
+    content.replaceChildren(el('div', 'row source-heading', heading, refresh))
+    if (!result.items.length) {
+      content.append(empty('book', t.noSources, t.noSourcesTip, button(t.goSearch, () => switchTo('sessions'))))
+    } else {
+      content.append(el('p', 'source-note', t.sourceNote))
+      for (const item of result.items) {
+        const counts = el('strong', '', t.linkedRecords(item.counts))
+        const forget = forgetButton({ candidateSource: item.candidateSource })
+        content.append(el('article', 'retained', counts, el('p', 'excerpt', item.snippet),
+          el('div', 'row', reference(item), forget)))
+      }
+    }
+    if (result.pages > 1) {
+      const turn = to => {
+        status('#notice')
+        loadCandidateSources(to, true)
+      }
+      const previous = button(t.previous, () => turn(sourcePage - 1))
+      const next = button(t.next, () => turn(sourcePage + 1))
+      previous.disabled = sourcePage === 1
+      next.disabled = sourcePage === result.pages
+      content.append(el('div', 'row pagination', previous, t.page(sourcePage, result.pages), next))
+    }
+    if (moveFocus) {
+      heading.tabIndex = -1
+      heading.focus()
+    }
+  })
 }
 
 function loadMemories() {
@@ -366,6 +406,7 @@ function manage(memory, action) {
 }
 
 function resetScope() {
+  sourcePage = 1
   results = undefined
   query.value = ''
   filter = 'all'
@@ -399,7 +440,5 @@ search.addEventListener('submit', event => {
   event.preventDefault()
   runSearch()
 })
-for (const tab of ['sessions', 'memories']) {
-  $('#' + tab).addEventListener('click', () => switchTo(tab))
-}
+for (const tab of tabs) tab.addEventListener('click', () => switchTo(tab.id))
 init()

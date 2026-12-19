@@ -3,8 +3,62 @@ import { sha256 } from './hash.mjs'
 
 // The event address survives edits and index rebuilds. Never key suppression
 // by message text, a generation, or a search result's position.
-export function sourceKey({ workspaceId, sessionId, eventSeq }) {
-  return sha256(JSON.stringify([workspaceId, sessionId, Number(eventSeq)]))
+function sourceAddress({ workspaceId, sessionId, eventSeq }) {
+  return JSON.stringify([workspaceId, sessionId, Number(eventSeq)])
+}
+
+export function sourceKey(source) {
+  return sha256(sourceAddress(source))
+}
+
+// Drafts can outlive both the original session and a deleted memory. Group
+// local evidence by event address, counting each record only once per address.
+export async function candidateSourcePage(store, workspaceId, page, limit) {
+  const list = store.listSourceSnapshots ?? store.list
+  if (typeof list !== 'function') throw new LedgerError('invalid_store', 'Listing sources requires list()')
+  const scoped = async table => (await list.call(store, table, workspaceId)).filter(row => row.workspaceId === workspaceId)
+  const groups = new Map()
+  const parents = new Map()
+  const rows = await scoped('candidates')
+  rows.sort((a, b) => b.createdAt.localeCompare(a.createdAt) || a.id.localeCompare(b.id))
+  for (const row of rows) {
+    const seen = new Set()
+    parents.set(row.id, seen)
+    for (const [index, source] of row.evidence.entries()) {
+      if (source.workspaceId !== workspaceId) continue
+      const key = sourceAddress(source)
+      if (seen.has(key)) continue
+      seen.add(key)
+      // The newest retained excerpt represents this address, even after edits.
+      if (!groups.has(key)) {
+        const locator = { candidateId: row.id, index }
+        groups.set(key, { locator, source, counts: { candidates: 0, memories: 0, cleared: 0 } })
+      }
+      groups.get(key).counts.candidates++
+    }
+  }
+
+  const total = groups.size
+  const pages = Math.max(1, Math.ceil(total / limit))
+  page = Math.min(page, pages)
+  const visible = new Map([...groups].slice((page - 1) * limit, page * limit))
+  if (visible.size) {
+    for (const row of await scoped('memories')) {
+      // Mirror the review's parent link, including memories whose text and
+      // evidence were already cleared by an ordinary delete.
+      const keys = new Set(parents.get(row.sourceCandidateId))
+      for (const source of row.evidence) if (source.workspaceId === workspaceId) keys.add(sourceAddress(source))
+      for (const key of keys) {
+        const item = visible.get(key)
+        if (!item) continue
+        item.counts.memories++
+        if (row.status === 'deleted') item.counts.cleared++
+      }
+    }
+  }
+  const items = [...visible.values()]
+  for (const { locator, source } of items) locator.key = sourceKey(source)
+  return { items, page, pages, total }
 }
 
 export async function planForget(store, workspaceId, id) {
