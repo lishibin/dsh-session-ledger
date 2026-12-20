@@ -50,6 +50,7 @@ export async function exercise(url, phase) {
   try {
     const panel = await openPanel(page, url)
     const select = panel.locator('#workspace')
+    const frame = page.locator('iframe[title="记忆账本"], iframe[title="Session Ledger"]')
     const click = selector => panel.locator(selector).click()
     const visible = selector => panel.locator(selector).first().waitFor({ state: 'visible' })
     const memory = 'Keep the previous Atlas image for 48 hours.'
@@ -66,8 +67,12 @@ export async function exercise(url, phase) {
       await click('#memories')
       await visible('.filters')
       assert.equal(await panel.locator('article').count(), 0)
+      await click('#candidateSources')
+      await visible('.source-heading')
+      await visible('.empty')
+      assert.equal(await panel.locator('article').count(), 0)
       assert.ok(!errors.some(message => message.startsWith('Ledger HTTP ')), 'Ledger route failed')
-      console.log('Web reindex passed: Harness still finds the event, Ledger hides it and the memory stays gone.')
+      console.log('Web reindex passed: Harness still finds the event, Ledger hides it and linked drafts and memories stay gone.')
       return
     }
     await snapshot(page, restart ? 'restart' : 'home')
@@ -94,7 +99,6 @@ export async function exercise(url, phase) {
     await snapshot(page, restart ? 'indexed' : 'results')
     if (!restart) {
       stage = 'narrow panel layout'
-      const frame = page.locator('iframe[title="记忆账本"], iframe[title="Session Ledger"]')
       await frame.evaluate(node => { node.style.width = '360px' })
       assert.equal(await panel.locator('html').evaluate(html => html.scrollWidth <= html.clientWidth), true)
       await snapshot(page, 'narrow')
@@ -117,7 +121,35 @@ export async function exercise(url, phase) {
       await click('#memories')
       await visible('.filters')
       assert.equal(await panel.locator('article').count(), 0)
+      if (!process.env.LEDGER_UPGRADE_FROM) {
+        stage = 'reviewing a canceled draft without saved memories'
+        await click('#candidateSources')
+        await visible('.retained')
+        assert.match(await panel.locator('.retained strong').innerText(), /1.*0/)
+        assert.match(await panel.locator('.retained').innerText(), /atlas-release/)
+        await snapshot(page, 'candidate-sources')
+        await frame.evaluate(node => { node.style.width = '360px' })
+        assert.equal(await panel.locator('html').evaluate(html => html.scrollWidth <= html.clientWidth), true)
+        await snapshot(page, 'candidate-narrow')
+        await click('.retained .forget')
+        await visible('dialog .impact')
+        assert.match(await panel.locator('dialog .impact').innerText(), /1.*0/)
+        await page.keyboard.press('Escape')
+        await panel.locator('dialog').waitFor({ state: 'hidden' })
+        await frame.evaluate(node => { node.style.width = '100%' })
+        await select.selectOption({ label: 'Boreal' })
+        await visible('.empty')
+        assert.doesNotMatch(await panel.locator('#content').innerText(), /atlas-release/)
+        await select.selectOption({ label: 'Atlas' })
+        await visible('.retained')
+      }
       await click('#sessions')
+      if (!process.env.LEDGER_UPGRADE_FROM) {
+        // Changing workspaces clears both the prior query and its results.
+        assert.equal(await panel.locator('#query').inputValue(), '')
+        await panel.locator('#query').fill('deployments')
+        await click('#search button')
+      }
       stage = 'saving an edited draft'
       await click('.tinted')
       await panel.locator('textarea').fill(memory)
@@ -187,18 +219,26 @@ export async function exercise(url, phase) {
       await click('.refresh')
       await visible('.filters')
       assert.equal(await panel.locator('article').count(), 0)
-      stage = 'forgetting a source after ordinary deletion'
-      await click('#sessions')
-      await panel.locator('#query').fill('deployments')
-      await click('#search button')
-      await click('article .forget')
+      stage = 'forgetting a retained draft source after ordinary deletion'
+      await click('#candidateSources')
+      await visible('.retained')
+      assert.equal(await panel.locator('.retained').count(), 1)
+      assert.match(await panel.locator('.retained strong').innerText(), /2.*1.*1.*(cleared|已清空)/)
+      assert.ok(!(await panel.locator('.retained').innerText()).includes(memory))
+      await snapshot(page, 'candidate-restart')
+      await click('.retained .forget')
       await visible('dialog .impact')
       assert.match(await panel.locator('dialog .impact').innerText(), /2.*1/)
       assert.match(await panel.locator('dialog .hint').first().innerText(), /already cleared|已清空/)
       await snapshot(page, 'forget-cleared')
       await click('footer .destructive')
       await visible('#notice')
+      await visible('.source-heading')
       await visible('.empty')
+      assert.equal(await panel.locator('article').count(), 0)
+      stage = 'verifying the forgotten address in both workspaces'
+      await click('#sessions')
+      await panel.locator('#query').fill('deployments')
       await click('#search button')
       await visible('.summary')
       assert.equal(await panel.locator('article').count(), 0)

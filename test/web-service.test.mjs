@@ -338,6 +338,82 @@ test('a revoked memory can be forgotten from its saved reference even if the Hos
   assert.deepEqual(await call('memories'), { items: [] })
 })
 
+test('a canceled draft can be found and forgotten after the original session is gone, without reading Harness', async () => {
+  const { call, dispatch, draft, sessionQuery, ledger, start, tick } = fixture()
+  const dismissed = await draft()
+  await call('dismiss', { review: dismissed.review })
+  const pending = await draft()
+  const [candidate] = await ledger.store.list('candidates')
+  for (const method of Object.keys(sessionQuery)) sessionQuery[method] = () => assert.fail('unexpected Host read')
+  const before = await ledger.store.list('candidates')
+  assert.deepEqual((await call('memories')).items, [])
+  assert.equal((await call('candidateSources', { workspace: 'boreal' })).total, 0)
+  const list = await call('candidateSources')
+  const { candidateSource, counts, ...source } = list.items[0]
+  assert.deepEqual(source, dismissed.sources[0])
+  assert.match(source.snippet, /REDACTED_SECRET/)
+  assert.equal(list.total, 1)
+  assert.deepEqual(counts, { candidates: 2, memories: 0, cleared: 0 })
+  assert.doesNotMatch(JSON.stringify(list), /private|do-not-return|Use rollback|nope|contentHash|candidateId|proposedText|token|host-only/i)
+  assert.ok(!JSON.stringify(list).includes(candidate.id))
+  const target = { candidateSource }
+  const input = { action: 'previewForget', workspace: 'atlas', target }
+  await assert.rejects(dispatch(input, 'other-browser'), { code: 'expired_reference' })
+  await assert.rejects(start()(input), { code: 'expired_reference' })
+  await assert.rejects(call('previewForget', { workspace: 'boreal', target }), { code: 'expired_reference' })
+  await assert.rejects(call('previewForget', { target: { ...target, sourceIndex: 0 } }), { code: 'invalid_input' })
+  await assert.rejects(call('previewForget', { target: { candidateSource: candidate.id } }), { code: 'expired_reference' })
+  await assert.rejects(call('preview', { source: candidateSource, text: 'reuse', kind: 'decision' }),
+    { code: 'expired_reference' })
+  const first = await dispatch(input)
+  assert.deepEqual(first.source, source)
+  assert.deepEqual(first.counts, { candidates: 2, memories: 0, cleared: 0 })
+  await call('cancelForget', { review: first.review })
+  tick(900_000)
+  await assert.rejects(dispatch(input), { code: 'expired_reference' })
+  assert.deepEqual(await ledger.store.list('candidates'), before)
+  assert.deepEqual(await ledger.store.list('forgotten'), [])
+  const [fresh] = (await call('candidateSources')).items
+  const { review } = await call('previewForget', { target: { candidateSource: fresh.candidateSource } })
+  assert.equal((await call('confirmForget', { review })).status, 'forgotten')
+  await assert.rejects(call('confirm', { review: pending.review }), { code: 'expired_reference' })
+  await assert.rejects(call('previewForget', { target: { candidateSource: fresh.candidateSource } }), { code: 'expired_reference' })
+  assert.deepEqual(await call('candidateSources'), { page: 1, pages: 1, total: 0, items: [] })
+  assert.deepEqual(await ledger.store.list('candidates'), [])
+})
+
+test('draft source pages are bounded and an old page never selects a different event', async () => {
+  const { call, draft, event, tick, ledger } = fixture()
+  for (let seq = 1; seq <= 13; seq++) {
+    event.seq = seq
+    await draft()
+    tick(1000)
+  }
+  for (const page of [0, -1, 1.5, '1']) {
+    await assert.rejects(call('candidateSources', { page }), { code: 'invalid_input' })
+  }
+  await assert.rejects(call('candidateSources', { limit: 10000 }), { code: 'invalid_input' })
+  const first = await call('candidateSources')
+  const second = await call('candidateSources', { page: 2 })
+  assert.equal(first.page, 1)
+  assert.equal(first.total, 13)
+  assert.equal(first.pages, 2)
+  assert.equal(first.items.length, 12)
+  assert.deepEqual(second.items.map(item => item.eventSeq), [1])
+  const target = { candidateSource: second.items[0].candidateSource }
+  event.seq = 14
+  await draft()
+  const review = await call('previewForget', { target })
+  assert.equal(review.source.eventSeq, 1)
+  await call('confirmForget', { review: review.review })
+  const next = await call('previewForget', { target: { candidateSource: first.items[0].candidateSource } })
+  assert.equal(next.source.eventSeq, 13)
+  await call('confirmForget', { review: next.review })
+  const last = await call('candidateSources', { page: 2 })
+  assert.deepEqual([last.page, last.pages, last.total, last.items.length], [1, 1, 12, 12])
+  assert.equal((await ledger.store.list('forgotten')).length, 2)
+})
+
 test('a forget during title lookup cannot restore old Web search results', async () => {
   const { call, search, sessionQuery } = fixture()
   const target = { source: (await search()).source }

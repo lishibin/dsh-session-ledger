@@ -103,6 +103,12 @@ mark { border-radius: 3px; background: var(--mark); color: inherit }
 .open:hover { text-decoration: underline }
 .forget { border: 0; background: transparent; color: var(--sub); padding-inline: 8px }
 .forget:hover, .forget:focus-visible { color: var(--red); background: var(--pink) }
+.source-heading .refresh { border: 0 }
+.source-note { color: var(--sub); margin: 4px 0 18px; text-wrap: pretty }
+.retained .excerpt { margin: 8px 0 }
+.retained .forget, .source-heading button, .pagination button { min-height: 44px; font-size: 14px }
+.pagination { margin-top: 20px; color: var(--sub) }
+.pagination button:disabled { cursor: default; background: transparent }
 .impact { margin-top: 16px; font-weight: 600 }
 .filters { gap: 4px; margin-bottom: 16px; flex-wrap: wrap }
 .filters button, .actions button { border: none; font-size: 13px; padding: 6px 12px }
@@ -142,9 +148,14 @@ footer { margin-top: 22px }
   article, dialog { padding: 16px }
   form { padding-left: 12px; gap: 6px }
   form .primary { padding: 9px 12px }
-  .row { align-items: flex-start; flex-direction: column }
+  article .row, blockquote .row { align-items: flex-start; flex-direction: column }
   .ref { flex: auto }
   .row button, .source-actions { align-self: flex-end }
   .source-actions { max-width: 100%; justify-content: flex-end; gap: 4px }
   .filters button { padding: 6px 9px }
+}
+@media (max-width: 420px) {
+  nav { justify-content: space-between; gap: 6px }
+  nav [data-icon] { display: none }
+  .pagination button { padding-inline: 9px }
 }

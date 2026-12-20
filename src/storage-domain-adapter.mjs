@@ -34,6 +34,17 @@ export function createStorageDomainAdapter(domain) {
       }
       return rows
     },
+    // A source page needs the links but never draft wording, confirmation
+    // metadata or memory text. Evidence fields are scalar in schema v1.
+    async listSourceSnapshots(table, workspaceId) {
+      const rows = []
+      for (const [, row] of getTable(domain, table).entries()) {
+        if (row.workspaceId !== workspaceId) continue
+        const { id, createdAt, status, sourceCandidateId, evidence } = row
+        rows.push({ id, workspaceId, createdAt, status, sourceCandidateId, evidence: evidence.map(source => ({ ...source })) })
+      }
+      return rows
+    },
     // Domain entries are immutable references. In schema v1 only the
     // evidence array and its flat source records need separate copies.
     async listMemorySnapshots(workspaceId) {
