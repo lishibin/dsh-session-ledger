@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
+import { createSessionLedger, InMemoryLedgerStore } from '../src/index.mjs'
 import { createHarnessSessionQueryAdapter } from '../src/session-query-adapter.mjs'
 
 test('Harness adapter scopes official SessionRecord shapes by cwd', async () => {
@@ -149,6 +150,7 @@ test('legacy Hosts without range reads release the lease and use exact reads', a
   })
   for (let i = 0; i < 2; i++) assert.equal((await adapter.readEvent(args)).text, 'legacy')
   assert.equal(releases, 1)
+  assert.equal(adapter.concurrentSearchReads, false)
   assert.equal(reads, 2)
 })
 
@@ -175,4 +177,111 @@ test('only the first Web search retries a transient persistence snapshot failure
   failure = Object.assign(new Error('storage', { cause: new Error('disk') }), { code: failed.code })
   await assert.rejects(adapter.searchSessions(query), failure)
   assert.equal(requests.length, 7)
+})
+
+function searchFixture(read) {
+  const workspaceId = '/atlas'
+  const ids = ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h']
+  const visits = []
+  const released = []
+  const titles = []
+  let active = 0
+  let peak = 0
+  const sessionQuery = createHarnessSessionQueryAdapter({
+    async searchSessions() {
+      return {
+        items: ids.map(id => ({ header: { id, cwd: workspaceId }, bestMatch: { seq: 1, time: 1 } })),
+        nextCursor: 'more',
+      }
+    },
+    async readEvent() { assert.fail('unexpected legacy read') },
+    async observeSession(id) {
+      visits.push(id)
+      peak = Math.max(peak, ++active)
+      return {
+        header: { id, cwd: workspaceId }, cursor: 1,
+        data: {
+          id,
+          async readEvents() {
+            await read(id)
+            return [{ type: 'user/message', seq: 1, time: 1, text: 'deploy ' + id }]
+          },
+        },
+        [Symbol.dispose]() { active--; released.push(id) },
+      }
+    },
+  }, {
+    getProjections({ id }) {
+      return { asOfSeq: 1, meta: { title: { seq: 1 } }, values: { title: 'Title ' + id } }
+    },
+  })
+  const ledger = createSessionLedger({ store: new InMemoryLedgerStore(), sessionQuery, confirmationSecret: 'test' })
+  const search = (limit, messagesOnly = true) => ledger.searchEvidence({
+    workspaceId, query: 'deploy', messagesOnly, limit,
+    onSessionTitle: (id, value) => titles.push([id, value]),
+  })
+  const forget = async sessionId => {
+    const review = await ledger.previewForget({ workspaceId, source: { workspaceId, sessionId, eventSeq: 1 } })
+    await review.confirm()
+  }
+  return { ids, visits, released, titles, search, forget, peak: () => peak }
+}
+
+test('Web verifies at most four pinned sources at once and returns titles and hits in rank order', async () => {
+  const { search, peak, visits, ids, released, titles } = searchFixture(async id => {
+    if (id === 'b') await new Promise(resolve => setImmediate(resolve))
+  })
+  const page = await search(6)
+  const expected = ids.slice(0, 6)
+  assert.equal(peak(), 4)
+  assert.deepEqual(visits, expected)
+  assert.ok(released.indexOf('c') < released.indexOf('b'))
+  assert.deepEqual(released.sort(), expected)
+  assert.deepEqual(page.items.map(item => item.sessionId), expected)
+  assert.deepEqual(titles, expected.map(id => [id, 'Title ' + id]))
+  assert.equal(page.nextCursor, 'more')
+})
+
+test('only Web messages overlap, even after a successful range read', async () => {
+  const { search, peak, visits, released, ids } = searchFixture(() => new Promise(resolve => setImmediate(resolve)))
+  await search(1)
+  await search(5, false)
+  assert.equal(peak(), 1)
+  assert.deepEqual(visits, ['a', ...ids.slice(0, 5)])
+  assert.deepEqual(released, visits)
+})
+
+test('a subsequent Web page still honors its smaller remaining budget', async () => {
+  const { search, forget, peak, visits, titles } = searchFixture(() => new Promise(resolve => setImmediate(resolve)))
+  await search(1)
+  await forget('b')
+  const page = await search(3)
+  assert.equal(peak(), 3)
+  assert.deepEqual(visits, ['a', 'a', 'c', 'd'])
+  assert.deepEqual(page.items.map(item => item.sessionId), ['a', 'c', 'd'])
+  assert.deepEqual(titles.map(([id]) => id), visits)
+})
+
+test('a failed batch drains open observations and never starts another batch', async () => {
+  const { search, visits, released, titles } = searchFixture(async id => {
+    if (id === 'b') throw new Error('read failed')
+    if (id === 'c') await new Promise(resolve => setImmediate(resolve))
+  })
+  await assert.rejects(search(8), /read failed/)
+  assert.deepEqual(visits, ['a', 'b', 'c', 'd', 'e'])
+  assert.deepEqual(released.sort(), visits)
+  assert.deepEqual(titles, [])
+})
+
+test('forgetting before and during a search hides the event and its title', async () => {
+  const { search, forget, visits, titles } = searchFixture(async id => {
+    if (id === 'c') await forget('b')
+  })
+  await forget('f')
+  const page = await search(8)
+  assert.ok(!visits.includes('f'))
+  assert.ok(visits.includes('b'))
+  const expected = ['a', 'c', 'd', 'e', 'g', 'h']
+  assert.deepEqual(page.items.map(item => item.sessionId), expected)
+  assert.deepEqual(titles.map(([id]) => id), expected)
 })

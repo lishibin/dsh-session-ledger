@@ -9,6 +9,31 @@ export function timings(samples, field) {
   return { samples: sorted.length, p50: rank(50), p95: rank(95), p99: rank(99) }
 }
 
+// Include suppression checks, source reads and excerpt generation. Subtract
+// per sample before ranking, since the slowest stages need not coincide.
+function outsideProvider(samples) {
+  return timings(samples.map(s => ({ ms: s.evidenceMs - s.providerMs })), 'ms')
+}
+
+// A provider may enumerate the same store several times. Sum successful
+// list calls inside each query before ranking the queries. Older reports
+// without this probe have no listing measurements.
+function listingStats(samples) {
+  if (!samples.every(s => Array.isArray(s.indexLists) && Array.isArray(s.liveLists))) return
+  const counts = {}
+  let liveAddedWithStableStorage = 0
+  const totals = samples.map(({ indexLists, liveLists, providerCalls }) => {
+    const count = indexLists.length
+    counts[count] = (counts[count] ?? 0) + 1
+    if (providerCalls === 1 && count > 1 && liveLists.some(row => row.added > 0)
+      && indexLists.slice(1).every(row => row.added === 0 && row.removed === 0 && row.revisionChanges === 0)) {
+      liveAddedWithStableStorage++
+    }
+    return { ms: indexLists.reduce((sum, row) => sum + row.ms, 0) }
+  })
+  return { totalMs: timings(totals, 'ms'), counts, liveAddedWithStableStorage }
+}
+
 export function summarize({ restarts, warm, browserRestarts }) {
   return {
     hostReadyMs: timings(restarts, 'hostReadyMs'),
@@ -16,10 +41,15 @@ export function summarize({ restarts, warm, browserRestarts }) {
     firstWebMs: timings(restarts, 'webMs'),
     firstEvidenceMs: timings(restarts, 'evidenceMs'),
     firstProviderMs: timings(restarts, 'providerMs'),
+    firstIndexLists: listingStats(restarts),
+    firstOutsideProviderMs: outsideProvider(restarts),
     processToFirstResultMs: timings(restarts, 'processToResultMs'),
     memoryMs: timings(restarts, 'memoryMs'),
     ...(browserRestarts && {
       firstVisibleMs: timings(browserRestarts.samples, 'clickToVisibleMs'),
+      browserProviderMs: timings(browserRestarts.samples, 'providerMs'),
+      browserIndexLists: listingStats(browserRestarts.samples),
+      browserOutsideProviderMs: outsideProvider(browserRestarts.samples),
       processToFirstVisibleMs: timings(browserRestarts.samples, 'processToVisibleMs'),
     }),
     warmWebMs: Object.fromEntries(['frequent', 'rare', 'miss'].map(kind => [
@@ -57,12 +87,30 @@ export function validate(report, enforce) {
       assert.ok(s.processToVisibleMs >= s.clickToVisibleMs, 'Invalid browser timings')
     }
   }
-  for (const s of [...restarts, ...warm, ...ui]) {
+  const unchanged = [...restarts, ...warm, ...ui]
+  if (report.browser) unchanged.push(report.browser)
+  for (const s of unchanged) {
+    assert.equal(s.extraReads, 0, 'Search indexed events outside the fixture')
     assert.equal(s.indexEventsRead, 0, 'Search reread unchanged history')
     assert.equal(s.indexSessionsRead, 0)
   }
   assert.equal(localized.outsideFirstTen, 0, 'Reconciliation read unchanged sessions')
   assert.ok(localized.indexSessionsRead <= 10)
+  const localizedEvents = 10 * (events / sessions + 1) + sessions
+  assert.ok(localized.indexEventsRead <= localizedEvents, 'Repeated localized history reads')
+  const controlled = [build, append, localized, report.browserRestarts?.build].filter(Boolean)
+  for (const s of controlled) {
+    assert.equal(s.extraSessionsRead, 0, 'Unexpected non-fixture session in controlled update')
+  }
+  for (const s of [...controlled, ...unchanged]) {
+    for (const field of ['fixtureReads', 'extraReads', 'extraSessionsRead', 'providerCalls']) {
+      assert.ok(Number.isSafeInteger(s[field]) && s[field] >= 0, 'Missing reading for ' + field)
+    }
+    assert.ok(s.providerCalls > 0, 'Missing indexed search')
+    assert.equal(s.fixtureReads + s.extraReads, s.indexEventsRead, 'Unaccounted index events')
+    assert.ok(s.extraSessionsRead <= s.indexSessionsRead, 'Unaccounted extra sessions')
+    assert.ok(!s.extraReads || s.extraSessionsRead, 'Extra events without a session')
+  }
   if (enforce) {
     assert.ok(events === 100_000 && restarts.length >= 20, 'Need 20 full restarts')
     assert.equal(new Set(restarts.map(s => s.workspace)).size, 10, 'Need all workspaces')

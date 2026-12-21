@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { readFile, rm, writeFile } from 'node:fs/promises'
+import { loadavg } from 'node:os'
 import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { workspaceTitle } from './fixture.mjs'
@@ -49,10 +50,11 @@ export async function withHost(profile, phase, sessions, run) {
       const entry = log.match(/dsh web: (http:\/\/127\.0\.0\.1:\d+\/\?token=\S+)/)?.[1]
       if (entry && await readFile(ready, 'utf8').catch(() => '')) {
         const hostReadyMs = performance.now() - started
+        const load1m = loadavg()[0]
         const samples = await run(entry, started)
         const metrics = (await readFile(join(home, 'metrics.jsonl'), 'utf8')).trim().split('\n').map(line => JSON.parse(line))
         assert.equal(metrics.length, samples.length, 'Every search requires one Host observation')
-        return metrics.map((metric, i) => ({ ...(i === 0 && { hostReadyMs }), ...samples[i], ...metric }))
+        return metrics.map((metric, i) => ({ ...(i === 0 && { hostReadyMs, load1m }), ...samples[i], ...metric }))
       }
       await delay(10)
     }

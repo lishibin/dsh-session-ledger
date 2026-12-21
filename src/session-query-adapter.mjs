@@ -68,7 +68,9 @@ export function createHarnessSessionQueryAdapter(sessionQuery, { extractText = d
     throw new LedgerError('invalid_session_query', 'ctx.sessionQuery is not available')
   }
   let degraded
-  let rangeReads = typeof sessionQuery.observeSession === 'function'
+  // Older Hosts can have observeSession but no asynchronous range reader.
+  // Establish support with one serial read before overlapping observations.
+  let rangeReads = typeof sessionQuery.observeSession === 'function' ? undefined : false
 
   function readProjectedTitle(view) {
     // Only request the title. Older Hosts may have no registered title
@@ -89,11 +91,12 @@ export function createHarnessSessionQueryAdapter(sessionQuery, { extractText = d
   // observation resolves just the matched session and pins its revision.
   // Keep candidate creation and promotion on their independent exact reads.
   async function readSource({ sessionId, seq, workspaceId, forSearch, onSessionTitle }) {
-    if (forSearch && rangeReads) {
+    if (forSearch && rangeReads !== false) {
       const view = await sessionQuery.observeSession(sessionId, { projectionMode: 'none' })
       try {
         if (view.header.id !== sessionId || workspaceKey(view.header) !== workspaceId) return
         if (typeof view.data?.readEvents === 'function') {
+          rangeReads = true
           if (seq > view.cursor) return
           const [target] = await view.data.readEvents(seq, seq + 1)
           // A null title is definitive. An unavailable or stale projection
@@ -114,6 +117,7 @@ export function createHarnessSessionQueryAdapter(sessionQuery, { extractText = d
   }
 
   return {
+    get concurrentSearchReads() { return rangeReads === true },
     async searchSessions({ query, limit = 20, workspaceId, cursor, messagesOnly = false, isHidden }) {
       if (messagesOnly && cursor?.snapshot) return scanMessages(sessionQuery, workspaceId, query, limit, cursor, isHidden)
       const values = workspaceId === 'unscoped' ? [null, workspaceId] : [workspaceId]

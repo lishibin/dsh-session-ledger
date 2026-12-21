@@ -12,8 +12,10 @@ import { summarize, validate } from './host/report.mjs'
 
 const { values } = parseArgs({ options: {
   runs: { type: 'string' }, smoke: { type: 'boolean' }, enforce: { type: 'boolean' },
-  browser: { type: 'boolean' },
+  browser: { type: 'boolean' }, persistence: { type: 'string', default: 'default' },
 } })
+const { persistence } = values
+assert.ok(['default', 'jsonl-12', 'sqlite'].includes(persistence), 'Use --persistence=default, jsonl-12 or sqlite')
 const sessions = values.smoke ? 40 : 1000
 const runs = Number(values.runs ?? (values.smoke ? 1 : 20))
 assert.ok(Number.isSafeInteger(runs) && runs > 0, '--runs requires a positive integer')
@@ -27,7 +29,12 @@ await withWebProfile(async profile => {
   const { dsh } = profile
   const hostVersion = execFileSync(dsh, ['--version'], { env: profile.env, encoding: 'utf8' }).trim()
   const pluginVersion = profile.version()
-  const patch = await readFile(new URL('../docs/examples/web-search.yml', import.meta.url), 'utf8')
+  const indexPatch = await readFile(new URL('../docs/examples/web-search.yml', import.meta.url), 'utf8')
+  // Only this disposable profile owns the session store. The shipped plugin
+  // never selects a persistence backend or migrates a user's history.
+  const storagePatch = persistence === 'default' ? ''
+    : await readFile(new URL('./host/persistence-' + persistence + '.yml', import.meta.url), 'utf8')
+  const patch = storagePatch + indexPatch
   const configure = target => target.patch(patch.trimEnd() + `
 - insert:
     - id: ledger-m7-probe
@@ -82,7 +89,7 @@ await withWebProfile(async profile => {
     }
     return samples
   })
-  console.log('Building', sessions * 100, 'events on DSH', hostVersion, 'with plugin', pluginVersion)
+  console.log('Building', sessions * 100, 'events on DSH', hostVersion, 'with plugin', pluginVersion, 'persistence', persistence)
   const [build] = await execute('build')
   console.log('Build', build)
   assert.equal(build.indexEventsRead, sessions * 100, 'Expected a cold, fully observed index build')
@@ -98,7 +105,8 @@ await withWebProfile(async profile => {
   console.log('Localized', localized)
   const report = {
     generatedAt: new Date().toISOString(), hostVersion, pluginVersion, packageSha256, node: process.version,
-    platform: process.platform, arch: process.arch, cpu: cpus()[0]?.model, memoryBytes: totalmem(),
+    persistence, patchSha256: createHash('sha256').update(patch).digest('hex'),
+    platform: process.platform, arch: process.arch, cpu: cpus()[0]?.model, logicalCpus: cpus().length, memoryBytes: totalmem(),
     fixtureSha256: fixtureHash(sessions), sessions, events: sessions * 100, workspaces: 10,
     // Unavailable on the public search API. Never infer writes from storage reads.
     providerCounters: { fullRebuilds: null, documentsAdded: null, documentsUpdated: null, documentsDeleted: null },
@@ -107,7 +115,8 @@ await withWebProfile(async profile => {
   report.summary = summarize(report)
   console.log('Summary (ms)', report.summary)
   await mkdir('bench/results', { recursive: true })
-  const output = 'bench/results/m7-' + (values.smoke ? 'smoke' : 'latest') + '.json'
+  const suffix = persistence === 'default' ? '' : '-' + persistence
+  const output = 'bench/results/m7-' + (values.smoke ? 'smoke' : 'latest') + suffix + '.json'
   const save = () => writeFile(output, JSON.stringify(report, null, 2) + '\n')
   await save()
   if (values.browser) {
@@ -118,7 +127,7 @@ await withWebProfile(async profile => {
     report.browser = { eventsBeforeLaunch: sessions * 102, ...observation }
     console.log('Browser', report.browser)
     await save()
-    assert.equal(observation.indexEventsRead, 0)
+    // Check this sample with the rest after saving the independent UI run.
     await withWebProfile(async fresh => {
       assert.equal(fresh.version(), pluginVersion)
       await configure(fresh)

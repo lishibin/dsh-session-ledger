@@ -1,0 +1,6 @@
+# Benchmark only. Keep the default Web storage root under the disposable
+# DSH_HOME and vary only the concurrency of JSONL listings.
+- id: session-persistence-jsonl
+  config:
+    root: !!js dshHomePath('sessions')
+    listConcurrency: 12
