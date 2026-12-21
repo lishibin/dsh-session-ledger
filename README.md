@@ -60,6 +60,8 @@ M5 已补齐来源二次验证、确认凭证防重放和记忆生命周期状�
 
 **[M8 开发中，尚未发布](docs/design/m8.md)。** 如果原会话已删除，或预览后取消了保存，可在「候选来源」核对账本保留的消息摘录。点「忘记来源」可预览将清除的候选和记忆记录，确认后账本才会清除关联记录并屏蔽这条消息。搜索结果和长期记忆的来源也提供同一操作。Harness 原会话和索引不受影响。
 
+恢复备份时，账本会用保留下来的遗忘标记重新清理旧记录。整份账本一起回滚时，只有另存的[遗忘清单](docs/design/m8.md#恢复备份前核对遗忘清单)才能帮助识别缺失的标记。清单需要提前导出。
+
 `src/plugin.mjs` 打开 `session_ledger` domain，提供 `ctx.sessionLedger` 与 `ctx.sessionLedgerConfirmation`。Web 端只提交工作区 ID，Host 通过 `workspaceRegistry` 解析规范路径。账本沿用 `SessionHeader.cwd` 作为存储范围，旧数据无需迁移。Web 的预览和确认编号只在当前 Host 进程内有效。
 
 参见 [0.2.0 发布说明](docs/release/0.2.0.md)、[0.1.0 发布说明](docs/release/0.1.0.md) 和 [M4 参考基准](docs/release/m4-benchmark.md)。

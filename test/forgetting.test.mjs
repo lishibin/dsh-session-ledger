@@ -232,3 +232,73 @@ test('a restart is safe after each durable write in a confirmed forget', async (
     await assert.rejects(next.getCandidate(memory.sourceCandidateId), { code: 'not_found' })
   }
 })
+
+test('first access reconciles a mixed backup once across markers and workspaces', async () => {
+  const { ledger, start, store, search, save, draft, reads } = fixture()
+  const [first, second] = (await search()).items
+  const saved = await save([first, second])
+  const cleared = await save([first])
+  await ledger.delete(cleared.id)
+  const old = await draft([second])
+  const { token } = await ledger.issueConfirmation(old.id)
+  const elsewhere = await save([(await search(other)).items[0]])
+  const candidates = await store.list('candidates', workspaceId)
+  const memories = await store.list('memories', workspaceId)
+  for (const source of [first, second]) await (await ledger.previewForget({ workspaceId, source })).confirm()
+  for (const row of candidates) await store.put('candidates', row.id, row)
+  for (const row of memories) await store.put('memories', row.id, row)
+
+  const list = store.list.bind(store)
+  const scans = []
+  store.list = (table, scope) => {
+    if (!scope) scans.push(table)
+    return list(table, scope)
+  }
+  reads.length = 0
+  const next = start()
+  await assert.rejects(next.promote(old.id, token), { code: 'not_found' })
+  await next.recover()
+  assert.deepEqual(scans, ['candidates', 'memories'])
+  assert.deepEqual((await next.listCandidateSources({ workspaceId })).items, [])
+  assert.deepEqual((await next.exportMemories({ workspaceId, includeDeleted: true })).memories, [])
+  assert.deepEqual(await next.listMemories({ workspaceId: other }), [elsewhere])
+  assert.equal(await store.get('memories', saved.id), undefined)
+  assert.equal((await list('forgotten')).length, 2)
+  assert.deepEqual(reads, [])
+})
+
+test('failed mixed-backup cleanup blocks reads and retries on the same instance or on restart', async () => {
+  for (const restart of [true, false]) {
+    const { ledger, start, store, search, save } = fixture()
+    const [source, otherSource] = (await search()).items
+    const memory = await save([source, otherSource])
+    const candidate = await ledger.getCandidate(memory.sourceCandidateId)
+    await (await ledger.previewForget({ workspaceId, source })).confirm()
+    await store.put('candidates', candidate.id, candidate)
+    await store.put('memories', memory.id, memory)
+    const remove = store.delete.bind(store)
+    store.delete = (table, id) => table === 'candidates' ? false : remove(table, id)
+    const next = start()
+    await assert.rejects(next.listCandidateSources({ workspaceId }), { code: 'invalid_store' })
+    await assert.rejects(next.exportMemories({ workspaceId }), { code: 'invalid_store' })
+    assert.equal(await store.get('memories', memory.id), undefined)
+    assert.deepEqual(await store.get('candidates', candidate.id), candidate)
+    store.delete = remove
+    const recovered = restart ? start() : next
+    assert.deepEqual((await recovered.searchEvidence({ workspaceId, query: 'source' })).items, [otherSource])
+    assert.equal(await store.get('candidates', candidate.id), undefined)
+  }
+})
+
+test('a miskeyed marker cannot authorize cleanup', async () => {
+  const { ledger, start, store, search, draft } = fixture()
+  const [source] = (await search()).items
+  const candidate = await draft([source])
+  await (await ledger.previewForget({ workspaceId, source })).confirm()
+  const [marker] = await store.list('forgotten')
+  await store.delete('forgotten', marker.id)
+  await store.put('forgotten', '0'.repeat(64), marker)
+  await store.put('candidates', candidate.id, candidate)
+  await assert.rejects(start().recover(), { code: 'invalid_store' })
+  assert.deepEqual(await store.get('candidates', candidate.id), candidate)
+})

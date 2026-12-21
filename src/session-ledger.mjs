@@ -62,6 +62,7 @@ function assertWorkspace(workspaceId) {
 
 export class SessionLedger {
   #tail = Promise.resolve()
+  #initialized = false
 
   constructor({ store, sessionQuery, confirmationSecret, now = Date.now, candidateTtlMs = defaultCandidateTtlMs }) {
     if (!store || typeof store.get !== 'function' || typeof store.put !== 'function') {
@@ -387,7 +388,8 @@ export class SessionLedger {
   // mutations and snapshots, leaving Host searches outside this queue.
   #serialize(operation) {
     const result = this.#tail.then(async () => {
-      await resumeForgetting(this.store)
+      await resumeForgetting(this.store, !this.#initialized)
+      this.#initialized = true
       return operation()
     })
     this.#tail = result.then(() => {}, () => {})

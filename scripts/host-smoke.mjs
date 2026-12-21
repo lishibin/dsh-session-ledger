@@ -66,7 +66,7 @@ async function boot({ home, dsh, args, env }, phase) {
         const api = new URL('/dsh-session-ledger/api', match[1])
         const anon = await fetch(api, { signal: AbortSignal.timeout(5000) })
         assert.ok([401, 403].includes(anon.status), 'Panel requires authenticated browser access')
-        if (web) {
+        if (web && phase !== 'verified') {
           if (phase === 'reindex') assert.equal(probe.originalIndexed, true, 'Original missing from Harness search')
           await web.exercise(match[1], phase)
           return
@@ -138,8 +138,18 @@ export async function apply(ctx) {
   await boot(profile, 'restart')
   if (web) {
     await rm(resultPath)
+    const checkpoint = join(profile.home, 'forgotten.json')
+    const withCheckpoint = key => base + web.indexPatch
+      + `- id: dsh-session-ledger\n  config:\n    ${key}: ${JSON.stringify(checkpoint)}\n`
     // The SQLite test index is in memory, so a third boot rebuilds it from scratch.
+    await profile.patch(withCheckpoint('exportForgottenTo'))
     await boot(profile, 'reindex')
+    const saved = JSON.parse(await readFile(checkpoint, 'utf8'))
+    assert.equal(saved.keys.length, 1, 'Export the source forgotten on the previous boot')
+    await rm(resultPath)
+    await profile.patch(withCheckpoint('verifyForgottenFrom'))
+    await boot(profile, 'verified')
+    console.log('Forgotten-source checkpoint passed: exported one marker and verified it on restart.')
   }
   console.log('Host smoke passed: fresh isolated Web profile, no configured secret, ledger services active, HTTP 200, restart successful.')
 }, upgradeFrom || target || undefined)

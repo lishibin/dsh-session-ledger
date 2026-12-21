@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdtemp, rm } from 'node:fs/promises'
+import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
@@ -7,6 +7,7 @@ import { BackendRegistry } from '@deepseek-ai/dsh-storage'
 import { defineDomain, DomainFacility } from '@deepseek-ai/dsh-storage-domain'
 import { JsonStorageBackend } from '@deepseek-ai/dsh-storage-json'
 import { sha256 } from '../src/hash.mjs'
+import { initializeLedger } from '../src/forget-checkpoint.mjs'
 import { sessionLedgerDomainSpec } from '../src/domain-spec.mjs'
 import { createSessionLedger } from '../src/session-ledger.mjs'
 import { createStorageDomainAdapter } from '../src/storage-domain-adapter.mjs'
@@ -50,6 +51,90 @@ async function closeRealDomain({ backend, domain }) {
   await domain.close()
   await backend.close()
 }
+
+test('an independent checkpoint rejects rolled-back markers and permits a newer ledger', async t => {
+  const home = await mkdtemp(join(tmpdir(), 'ledger-checkpoint-'))
+  let opened
+  t.after(async () => {
+    if (opened) await closeRealDomain(opened)
+    await rm(home, { recursive: true, force: true })
+  })
+  const checkpoint = join(home, 'markers.json')
+  const workspaceId = 'workspace-a'
+  async function restart() {
+    if (opened) await closeRealDomain(opened)
+    opened = await openRealDomain(join(home, 'store'))
+    return createSessionLedger({
+      store: createStorageDomainAdapter(opened.domain),
+      sessionQuery: createSessionQuery(), confirmationSecret: 'fixture',
+    })
+  }
+  const original = await restart()
+  const evidence = (await original.searchEvidence({ workspaceId, query: 'rollback' })).items
+  const draft = await original.createCandidate({ workspaceId, proposedText: 'original rule', evidence })
+  const { token } = await original.issueConfirmation(draft.id)
+  const saved = await original.promote(draft.id, token)
+  const candidate = await original.getCandidate(draft.id)
+  await (await original.previewForget({ workspaceId, source: evidence[0] })).confirm()
+  const recorded = await restart()
+  await initializeLedger(recorded, { exportForgottenTo: checkpoint })
+  const text = await readFile(checkpoint, 'utf8')
+  const [marker] = await recorded.store.list('forgotten')
+  assert.deepEqual(JSON.parse(text).keys, [marker.id])
+  assert.doesNotMatch(text, /workspace-a|session-a|original rule|rollback|createdAt|confirmation/i)
+  if (process.platform !== 'win32') assert.equal((await stat(checkpoint)).mode & 0o077, 0)
+
+  // Simulate an old backup through public Domain operations only.
+  await recorded.store.delete('forgotten', marker.id)
+  await recorded.store.put('candidates', candidate.id, candidate)
+  await recorded.store.put('memories', saved.id, saved)
+  const rolledBack = await restart()
+  const noOutput = join(home, 'should-not-exist')
+  await assert.rejects(initializeLedger(rolledBack, { verifyForgottenFrom: checkpoint, exportForgottenTo: noOutput }),
+    { code: 'incomplete_restore' })
+  await assert.rejects(stat(noOutput), { code: 'ENOENT' })
+  assert.deepEqual(await rolledBack.store.get('memories', saved.id), saved)
+  assert.deepEqual(await rolledBack.store.list('forgotten'), [])
+
+  // Bring back the authoritative markers plus another, newer choice.
+  await rolledBack.store.put('forgotten', marker.id, marker)
+  const newer = { ...marker, id: 'f'.repeat(64) }
+  await rolledBack.store.put('forgotten', newer.id, newer)
+  const mixed = await restart()
+  await initializeLedger(mixed, { verifyForgottenFrom: checkpoint })
+  assert.deepEqual((await mixed.exportMemories({ workspaceId })).memories, [])
+  assert.equal((await mixed.listCandidateSources({ workspaceId })).total, 0)
+  assert.deepEqual((await mixed.searchEvidence({ workspaceId, query: 'rollback' })).items, [])
+  assert.equal((await mixed.store.list('forgotten')).length, 2)
+  await assert.rejects(initializeLedger(mixed, { exportForgottenTo: checkpoint }), { code: 'checkpoint_write_failed' })
+  assert.equal(await readFile(checkpoint, 'utf8'), text)
+  const again = await restart()
+  assert.deepEqual(await again.store.list('candidates'), [])
+  assert.deepEqual(await again.store.list('memories'), [])
+  await initializeLedger(again, { verifyForgottenFrom: checkpoint })
+})
+
+test('checkpoint verification rejects malformed, corrupted and ambiguous files without a purge', async t => {
+  const home = await mkdtemp(join(tmpdir(), 'ledger-invalid-checkpoint-'))
+  t.after(() => rm(home, { recursive: true, force: true }))
+  const path = join(home, 'check.json')
+  const ledger = { recover() { assert.fail('cannot begin cleanup') } }
+  const rejected = verifyForgottenFrom => assert.rejects(initializeLedger(ledger, { verifyForgottenFrom }), error => {
+    assert.equal(error.code, 'invalid_checkpoint')
+    assert.ok(!error.message.includes(home))
+    return true
+  })
+  await rejected('relative.json')
+  await rejected(path)
+  const format = 'session_ledger/forgotten/v1'
+  const id = 'a'.repeat(64)
+  const json = (keys, extra) => JSON.stringify({ format, keys, checksum: sha256(JSON.stringify([format, keys])), ...extra })
+  for (const data of ['{', 'null', json([id, id]), json(['f'.repeat(64), id]), json(['pending']),
+    json([id], { keys: [] }), json([], { format: 'other' }), json([], { text: 'unexpected' })]) {
+    await writeFile(path, data)
+    await rejected(path)
+  }
+})
 
 test('real storage domain restores promoted memories after a process restart', async () => {
   const root = await mkdtemp(join(tmpdir(), 'dsh-session-ledger-'))
@@ -166,6 +251,7 @@ test('a three-table v1 domain upgrades in place and finishes an interrupted forg
     // Use the old three-table interface when seeding the pre-upgrade profile.
     const get = legacy.store.get
     legacy.store.get = (table, key) => table === 'forgotten' ? undefined : get(table, key)
+    legacy.store.forgottenEntries = async () => []
     const evidence = (await legacy.searchEvidence(search)).items
     const { id } = await legacy.createCandidate({ workspaceId, proposedText: 'old draft', evidence })
     const { token } = await legacy.issueConfirmation(id)

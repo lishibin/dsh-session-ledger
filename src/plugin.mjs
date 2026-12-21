@@ -1,5 +1,6 @@
 import Schema from '@deepseek-ai/schemastery'
 import { resolveConfirmationSecret } from './confirmation-secret.mjs'
+import { initializeLedger } from './forget-checkpoint.mjs'
 import { extractSessionEventText } from '@deepseek-ai/dsh-session-query'
 import { createSessionLedger } from './session-ledger.mjs'
 import { createSessionLedgerConfirmationService } from './confirmation.mjs'
@@ -14,6 +15,8 @@ export const inject = ['sessionQuery', 'storageDomain', 'userQuestions']
 export const Config = Schema.object({
   confirmationSecret: Schema.string(),
   candidateTtlMs: Schema.number().default(24 * 60 * 60 * 1_000),
+  verifyForgottenFrom: Schema.string(),
+  exportForgottenTo: Schema.string(),
 })
 
 /**
@@ -36,7 +39,7 @@ export async function apply(ctx, config) {
     candidateTtlMs: config.candidateTtlMs,
   })
   try {
-    await ledger.recover()
+    await initializeLedger(ledger, config)
   } catch (error) {
     await domain.close()
     throw error

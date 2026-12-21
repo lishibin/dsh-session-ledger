@@ -49,6 +49,18 @@ test('source snapshots isolate workspaces and leave wording and confirmations in
   }
 })
 
+test('inconsistent backup keys cannot redirect a review or restore to another record', async () => {
+  const adapter = createStorageDomainAdapter(fakeDomain())
+  for (const table of ['candidates', 'memories']) {
+    const target = { id: 'target', workspaceId: 'boreal', evidence: [] }
+    await adapter.put(table, 'target', target)
+    await adapter.put(table, 'wrong', { ...target, workspaceId: 'atlas' })
+    await assert.rejects(adapter.list(table, 'atlas'), { code: 'invalid_store' })
+    await assert.rejects(adapter.listSourceSnapshots(table), { code: 'invalid_store' })
+    assert.deepEqual(await adapter.list(table, 'boreal'), [target])
+  }
+})
+
 test('storage domain refuses to open when its routed backend is missing', async () => {
   const ctx = {
     storage: { backend: new BackendRegistry() },
