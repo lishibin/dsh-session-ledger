@@ -1,7 +1,7 @@
 import Schema from '@deepseek-ai/schemastery'
 import { resolveConfirmationSecret } from './confirmation-secret.mjs'
 import { initializeLedger } from './forget-checkpoint.mjs'
-import { extractSessionEventText } from '@deepseek-ai/dsh-session-query'
+import * as queryTools from '@deepseek-ai/dsh-session-query'
 import { createSessionLedger } from './session-ledger.mjs'
 import { createSessionLedgerConfirmationService } from './confirmation.mjs'
 import { sessionLedgerDomainSpec } from './domain-spec.mjs'
@@ -29,7 +29,8 @@ export async function apply(ctx, config) {
   const domain = await ctx.storageDomain.open(sessionLedgerDomainSpec)
   const store = createStorageDomainAdapter(domain)
   const sessionQuery = createHarnessSessionQueryAdapter(ctx.sessionQuery, {
-    extractText: extractSessionEventText,
+    extractText: queryTools.extractSessionEventText,
+    queryTools,
     getProjections: (data, keys) => ctx.get('sessionProjections')?.getProjections?.(data, keys),
   })
   const ledger = createSessionLedger({

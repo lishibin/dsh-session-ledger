@@ -319,3 +319,94 @@ test('forgetting the best match propagates cancellation to the alternative looku
   }), { name: 'AbortError' })
   assert.equal(alternatives, 1)
 })
+
+function scanFixture() {
+  const workspaceId = '/atlas'
+  const records = ['a', 'b', 'c'].map(id => ({ header: { id, cwd: id === 'b' ? '/boreal' : workspaceId } }))
+  const events = [{ seq: 0 }, { seq: 1 }]
+  const calls = []
+  const controller = new AbortController()
+  const request = { query: 'policy', limit: 1, workspaceId, messagesOnly: true, signal: controller.signal }
+  const queryTools = {
+    assertSessionHeadersCompatible(listed, observed) {
+      calls.push('header')
+      assert.deepEqual(listed, observed)
+    },
+    buildSessionEventSearchDocuments(id, log) {
+      calls.push('build-' + id)
+      assert.equal(log, events)
+      return log
+    },
+    filterSessionEventDocuments(documents, filters) {
+      calls.push('filter')
+      assert.deepEqual(filters, [
+        { kind: 'type', values: ['user/message', 'assistant/message'] },
+        { kind: 'text', text: 'policy' },
+      ])
+      return documents
+    },
+  }
+  const data = {
+    async readEvents(start, end) {
+      calls.push('range')
+      assert.deepEqual([start, end], [0, 2])
+      return events
+    },
+  }
+  const service = {
+    async searchSessions() {
+      calls.push('search')
+      throw Object.assign(new Error(), { code: 'SESSION_QUERY_SEARCH_DISABLED' })
+    },
+    async listSessions(signal) {
+      calls.push('list')
+      assert.equal(signal, controller.signal)
+      return records
+    },
+    async observeSession(id, options) {
+      calls.push('observe-' + id)
+      assert.deepEqual(options, { projectionMode: 'none', signal: controller.signal })
+      const header = { ...records.find(row => row.header.id === id).header }
+      return { header, cursor: 1, data, [Symbol.dispose]() { calls.push('release') } }
+    },
+    async filterEvents() { assert.fail('unexpected per-session listing') },
+    async readEvent() { assert.fail('unexpected read') },
+  }
+  const adapter = createHarnessSessionQueryAdapter(service, { queryTools })
+  return { request, adapter, controller, calls, data, queryTools, service }
+}
+
+test('scanning uses one scoped list per page and filters a pinned cut with Host predicates', async () => {
+  const { request, adapter, calls } = scanFixture()
+  const first = await adapter.searchSessions({ ...request, isHidden: (id, seq) => id === 'a' && seq === 1 })
+  assert.deepEqual(first.items, [{ sessionId: 'a', eventSeq: 0 }])
+  assert.deepEqual(first.coverage, { scanned: 1, total: 2 })
+  const second = await adapter.searchSessions({ ...request, cursor: first.nextCursor })
+  assert.deepEqual(second.items, [{ sessionId: 'c', eventSeq: 1 }])
+  assert.equal(second.nextCursor, undefined)
+  assert.deepEqual(calls, [
+    'search', 'list', 'observe-a', 'header', 'range', 'build-a', 'filter', 'release',
+    'list', 'observe-c', 'header', 'range', 'build-c', 'filter', 'release',
+  ])
+})
+
+test('a scan releases the cut and stops on a header conflict, read failure or cancellation', async () => {
+  for (const kind of ['conflict', 'read', 'abort']) {
+    const { adapter, request, controller, calls, queryTools, data } = scanFixture()
+    if (kind === 'conflict') queryTools.assertSessionHeadersCompatible = () => { throw new Error('conflict') }
+    if (kind === 'read') data.readEvents = async () => { throw new Error('read') }
+    if (kind === 'abort') data.readEvents = async () => { controller.abort(); return [] }
+    await assert.rejects(adapter.searchSessions({ ...request, limit: 2 }),
+      kind === 'abort' ? { name: 'AbortError' } : { message: kind })
+    assert.deepEqual(calls, ['search', 'list', 'observe-a', ...(kind === 'conflict' ? [] : ['header']), 'release'])
+  }
+})
+
+test('an older Host without observation data uses filterEvents after releasing the first lease', async () => {
+  const { adapter, service, request, calls, data } = scanFixture()
+  delete data.readEvents
+  service.filterEvents = async id => { calls.push('legacy-' + id); return [] }
+  const result = await adapter.searchSessions({ ...request, limit: 2 })
+  assert.deepEqual(result.coverage, { scanned: 2, total: 2 })
+  assert.deepEqual(calls, ['search', 'list', 'observe-a', 'header', 'release', 'legacy-a', 'legacy-c'])
+})
