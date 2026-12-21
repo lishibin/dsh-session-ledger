@@ -3,19 +3,40 @@ import { launchBrowser, openPanel, snapshot } from '../../scripts/web-smoke.mjs'
 import { restartQuery, terms, verifyPage, workspaceTitle } from './fixture.mjs'
 import { connect, withHost } from './web.mjs'
 
-async function firstResult(page, entry, started, { workspace, query }) {
+export async function firstResult(page, entry, started, { workspace, query }) {
   const panel = await openPanel(page, entry)
-  await panel.locator('#workspace').selectOption({ label: workspaceTitle(workspace) })
-  await panel.locator('#query').fill(query)
+  const label = workspaceTitle(workspace)
+  await panel.locator('#workspace').selectOption({ label })
   const submit = panel.locator('#search button')
   // Use the iframe clock at the actual click and check layout on each frame.
   // Playwright's selector polling can add hundreds of ms to short searches.
-  await submit.evaluate(button => {
+  await submit.evaluate((button, { label, query }) => {
+    // A late Host prompt can take focus between Playwright's focus and
+    // insertText. Set up this fixture within the frame in one task.
+    const input = button.form.querySelector('#query')
+    const scope = document.querySelector('#workspace')
+    if (input.disabled || input.readOnly || !input.checkVisibility()) throw new Error('Search input unavailable')
+    input.focus()
+    input.value = query
+    input.dispatchEvent(new Event('input', { bubbles: true }))
+    const matches = () => input.value === query && scope.selectedOptions[0]?.label === label
+    if (!matches()) throw new Error('Unexpected search form after setup')
     button.addEventListener('click', () => performance.mark('ledger-search'), { once: true })
-  })
+    button.form.addEventListener('submit', () => {
+      performance.mark('ledger-submit', { detail: matches() })
+    }, { once: true, capture: true })
+  }, { label, query })
   await submit.click()
   const clickToVisibleMs = await submit.evaluate(async () => {
-    const [{ startTime }] = performance.getEntriesByName('ledger-search')
+    const [click] = performance.getEntriesByName('ledger-search')
+    if (!click) throw new Error('Missing click in the search frame')
+    const [submission] = performance.getEntriesByName('ledger-submit')
+    if (!submission) {
+      throw new Error('Search click did not submit the form, input present=' +
+        Boolean(document.querySelector('#query')?.value.trim()))
+    }
+    if (!submission.detail) throw new Error('Search form changed before submit')
+    const { startTime } = click
     while (performance.now() - startTime < 30_000) {
       await new Promise(requestAnimationFrame)
       const first = document.querySelector('article')
@@ -26,7 +47,19 @@ async function firstResult(page, entry, started, { workspace, query }) {
         return rect.height > 0 && rect.width > 0 && rect.top >= 0 && rect.bottom <= innerHeight
       })) return performance.now() - startTime
     }
-    throw new Error('No visible source on the first page')
+    // Separate an unsubmitted form from HTTP and rendering failures. Keep
+    // launcher URLs, inputs, response bodies and source identifiers private.
+    const statuses = performance.getEntriesByType('resource')
+      .filter(r => r.startTime >= startTime && new URL(r.name).pathname === '/dsh-session-ledger/api')
+      .map(r => r.responseStatus)
+    throw new Error('No visible source on the first page ' + JSON.stringify({
+      submitted: performance.getEntriesByName('ledger-submit').length, statuses,
+      hasQuery: Boolean(document.querySelector('#query')?.value.trim()),
+      workspaceSelected: Boolean(document.querySelector('#workspace')?.value),
+      loading: Boolean(document.querySelector('#content .loading')),
+      retry: Boolean(document.querySelector('#content .empty button')),
+      articles: document.querySelectorAll('article').length,
+    }))
   })
   const sample = { workspace, clickToVisibleMs, processToVisibleMs: performance.now() - started }
   assert.match(await panel.locator('.summary').innerText(), /Most relevant first|按相关度排序/)

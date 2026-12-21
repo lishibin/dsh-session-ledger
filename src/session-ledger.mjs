@@ -107,18 +107,20 @@ export class SessionLedger {
           Boolean(await this.store.get('forgotten', sourceKey({ workspaceId, sessionId, eventSeq }))),
       } : {}),
     })
-    const evidence = []
-    for (const rawHit of asArray(response)) {
+    const titles = new Map()
+    const readHit = async rawHit => {
       const hit = normalizeHit(rawHit, workspaceId)
-      if (!hit || hit.workspaceId !== workspaceId || await this.store.get('forgotten', sourceKey(hit))) continue
+      if (!hit || hit.workspaceId !== workspaceId || await this.store.get('forgotten', sourceKey(hit))) return
+      let title
       const rawEvent = await this.sessionQuery.readEvent({
-        sessionId: hit.sessionId, seq: hit.eventSeq, workspaceId, forSearch: true, onSessionTitle,
+        sessionId: hit.sessionId, seq: hit.eventSeq, workspaceId, forSearch: true,
+        onSessionTitle: onSessionTitle && ((id, value) => { if (id === hit.sessionId) title = value }),
       })
       if (!rawEvent) {
         throw new LedgerError('source_unavailable', `event ${hit.sessionId}:${hit.eventSeq} could not be read`, { hit })
       }
       const event = normalizeEvent(rawEvent, hit)
-      if (messagesOnly && !['user/message', 'assistant/message'].includes(rawEvent.eventType)) continue
+      if (messagesOnly && !['user/message', 'assistant/message'].includes(rawEvent.eventType)) return
       if (
         event.workspaceId !== workspaceId
         || event.sessionId !== hit.sessionId
@@ -127,7 +129,7 @@ export class SessionLedger {
         throw new LedgerError('evidence_changed', `search hit ${hit.sessionId}:${hit.eventSeq} resolved to a different event`, { hit })
       }
       const contentHash = sha256(event.text)
-      evidence.push({
+      const item = {
         workspaceId,
         sessionId: event.sessionId,
         eventSeq: event.eventSeq,
@@ -136,11 +138,30 @@ export class SessionLedger {
         ...(event.sourceGeneration ? { sourceGeneration: event.sourceGeneration } : {}),
         snippet: evidenceExcerpt(event.text, query),
         contentHash,
-      })
-      if (evidence.length >= limit) break
+      }
+      if (title !== undefined) titles.set(item, title)
+      return item
+    }
+
+    const hits = asArray(response)
+    const evidence = []
+    for (let start = 0; start < hits.length && evidence.length < limit;) {
+      // Bound open observations and drain them even if an earlier hit fails.
+      // Consume in provider order and never read past the remaining page budget.
+      const width = messagesOnly && this.sessionQuery.concurrentSearchReads === true ? 4 : 1
+      const batch = hits.slice(start, start + Math.min(width, limit - evidence.length))
+      start += batch.length
+      for (const result of await Promise.allSettled(batch.map(readHit))) {
+        if (result.status === 'rejected') throw result.reason
+        if (result.value) evidence.push(result.value)
+      }
+    }
+    const items = await this.visibleEvidence(evidence)
+    for (const item of items) {
+      if (titles.has(item)) onSessionTitle(item.sessionId, titles.get(item))
     }
     return {
-      query, workspaceId, items: await this.visibleEvidence(evidence),
+      query, workspaceId, items,
       ...(response?.nextCursor !== undefined ? { nextCursor: response.nextCursor } : {}),
       ...(response?.coverage ? { coverage: response.coverage } : {}),
     }

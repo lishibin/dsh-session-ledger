@@ -8,7 +8,7 @@ import { pathToFileURL } from 'node:url'
 import { addition, history, localized, sessionId, workspaceTitle } from './fixture.mjs'
 
 export const name = 'ledger-m7-probe'
-export const inject = ['sessionLedger', 'sessionQuery', 'sessionPersistence', 'workspaceRegistry']
+export const inject = ['sessionLedger', 'sessionQuery', 'sessions', 'sessionPersistence', 'workspaceRegistry']
 
 async function populate(ctx, home, phase, sessions) {
   // Resolve the public header builder from the running CLI, including its
@@ -45,22 +45,64 @@ async function populate(ctx, home, phase, sessions) {
 
 // Instrument only public calls inside this disposable Host. Count events
 // returned by storage handles, not bytes on disk or private SQLite writes.
-export function observe(ctx, home) {
+export function observe(ctx, home, sessions) {
+  const fixtures = new Set(Array.from({ length: sessions }, (_, i) => sessionId(i)))
+  const firstTen = new Set(Array.from({ length: 10 }, (_, i) => sessionId(i)))
   const calls = new AsyncLocalStorage()
   function wrap(service, method, wrapper) {
     const original = service[method]
     service[method] = wrapper(original)
     ctx.effect(() => () => { service[method] = original })
   }
+  // The UI can attach a live session while the provider is observing its
+  // durable snapshot. Compare membership within a single provider call only.
+  wrap(ctx.sessions, 'list', original => function (...args) {
+    const rows = original.apply(this, args)
+    const scope = calls.getStore()
+    if (scope?.index) {
+      const ids = new Set(rows.map(row => row.id))
+      const stats = {
+        providerCall: scope.providerCall, sessions: ids.size,
+        extra: [...ids].filter(id => !fixtures.has(id)).length,
+      }
+      if (scope.live) {
+        stats.added = [...ids].filter(id => !scope.live.has(id)).length
+        stats.removed = scope.live.size + stats.added - ids.size
+      }
+      // Match IDs only within this provider call. A late live owner can
+      // shadow a cold read even if the durable listing did not change.
+      if (scope.extraReadIds) {
+        stats.extraReadNowLive = [...scope.extraReadIds].filter(id => ids.has(id)).length
+      }
+      scope.live = ids
+      scope.sample.liveLists.push(stats)
+    }
+    return rows
+  })
   wrap(ctx.sessionPersistence, 'list', original => async function (...args) {
     const scope = calls.getStore()
     if (scope) scope.sample.listCalls++
     if (!scope?.index) return original.apply(this, args)
     const start = performance.now()
-    const rows = await original.apply(this, args)
+    let rows
+    try {
+      rows = await original.apply(this, args)
+    } catch (error) {
+      // The provider wraps listing failures. Keep only this known condition,
+      // without storage paths, arbitrary error strings or session IDs.
+      scope.sample.failedLists ??= []
+      scope.sample.failedLists.push({
+        providerCall: scope.providerCall, ms: performance.now() - start,
+        storageMissing: error?.code === 'SESSION_STORAGE_MISSING',
+      })
+      throw error
+    }
     // Multiple list pairs can indicate the Host had to recheck a changing
     // corpus. Compare opaque revisions only within this one provider call.
-    const stats = { ms: performance.now() - start, sessions: rows.length }
+    const stats = {
+      ms: performance.now() - start, providerCall: scope.providerCall, sessions: rows.length,
+      extra: rows.filter(row => !fixtures.has(row.header.id)).length,
+    }
     const revisions = new Map(rows.map(row => [row.header.id, row.revision]))
     if (scope.previous) {
       let added = 0
@@ -87,6 +129,16 @@ export function observe(ctx, home) {
         if (scope.index) {
           scope.ids.add(id)
           scope.sample.indexEventsRead += result.events.length
+          if (fixtures.has(id)) {
+            scope.sample.fixtureReads += result.events.length
+          } else {
+            scope.extraReadIds ??= new Set()
+            scope.extraReadIds.add(id)
+            scope.sample.extraReads += result.events.length
+            for (const event of result.events) {
+              if (event.type === 'user/message' || event.type === 'assistant/message') scope.sample.extraMessagesRead++
+            }
+          }
         } else {
           scope.sample.sourceEventsRead += result.events.length
         }
@@ -99,12 +151,18 @@ export function observe(ctx, home) {
     const scope = calls.getStore()
     if (!scope) return original.apply(this, args)
     const start = performance.now()
-    const page = await calls.run({ ...scope, index: true }, () => original.apply(this, args))
-    scope.sample.providerMs = performance.now() - start
-    return page
+    const providerCall = ++scope.sample.providerCalls
+    try {
+      return await calls.run({ ...scope, index: true, providerCall }, () => original.apply(this, args))
+    } finally {
+      scope.sample.providerMs = (scope.sample.providerMs ?? 0) + (performance.now() - start)
+    }
   })
   wrap(ctx.sessionLedger, 'searchEvidence', original => async function (...args) {
-    const sample = { indexEventsRead: 0, sourceEventsRead: 0, listCalls: 0, indexLists: [] }
+    const sample = {
+      indexEventsRead: 0, sourceEventsRead: 0, listCalls: 0, indexLists: [],
+      fixtureReads: 0, extraReads: 0, extraMessagesRead: 0, providerCalls: 0, liveLists: [],
+    }
     const ids = new Set()
     const start = performance.now()
     try {
@@ -117,7 +175,8 @@ export function observe(ctx, home) {
     } finally {
       sample.evidenceMs = performance.now() - start
       sample.indexSessionsRead = ids.size
-      sample.outsideFirstTen = [...ids].filter(id => id >= sessionId(10)).length
+      sample.extraSessionsRead = [...ids].filter(id => !fixtures.has(id)).length
+      sample.outsideFirstTen = [...ids].filter(id => !firstTen.has(id)).length
       sample.peakRssKiB = process.resourceUsage().maxRSS
       appendFileSync(join(home, 'metrics.jsonl'), JSON.stringify(sample) + '\n')
     }
@@ -131,6 +190,6 @@ export async function apply(ctx) {
   const sessions = Number(LEDGER_BENCH_SESSIONS)
   assert.ok([40, 1000].includes(sessions))
   if (phase !== 'restart') await populate(ctx, home, phase, sessions)
-  observe(ctx, home)
+  observe(ctx, home, sessions)
   await writeFile(join(home, 'ready'), 'ready')
 }

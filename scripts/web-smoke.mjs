@@ -22,7 +22,9 @@ export async function openPanel(page, url) {
   // The optional account prompt can arrive even after the panel has opened.
   const prompt = page.getByRole('button', { name: /API Key/i }).first()
   await page.addLocatorHandler(prompt, async () => {
-    await page.keyboard.press('Escape')
+    // The ledger search input may still own focus. A page-wide Escape
+    // would clear its value before the first submit.
+    await prompt.press('Escape')
   })
   const entry = page.getByText(/^(记忆账本|Session Ledger)$/).first()
   if (!(await entry.isVisible())) await page.getByText(/^(更多|More)$/).first().click()

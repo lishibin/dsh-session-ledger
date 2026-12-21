@@ -1,0 +1,10 @@
+# Benchmark only. Activating this provider on an existing JSONL profile can
+# import sessions and route later writes to a different authoritative store.
+- id: session-persistence-jsonl
+  disabled: true
+- insert:
+    - id: session-persistence-sqlite
+      name: '@deepseek-ai/dsh-session-persistence-sqlite'
+      config:
+        root: !!js dshHomePath('sessions')
+        recovery: report
