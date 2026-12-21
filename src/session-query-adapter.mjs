@@ -12,31 +12,35 @@ function isoTime(value) {
 const messages = { kind: 'type', values: ['user/message', 'assistant/message'] }
 const alternativesLimit = 12
 
-async function firstVisible(matches, sessionId, isHidden) {
+async function firstVisible(matches, sessionId, isHidden, signal) {
   for (const match of matches) {
+    signal?.throwIfAborted()
     if (!isHidden || !await isHidden(sessionId, match.seq)) return match
   }
 }
 
-async function searchPage(sessionQuery, request) {
+async function searchPage(sessionQuery, request, signal) {
+  const exec = signal && { signal }
   try {
-    return await sessionQuery.searchSessions(request)
+    return await sessionQuery.searchSessions(request, exec)
   } catch (error) {
+    signal?.throwIfAborted()
     // Opening a Web profile may create a new session during the first index
     // snapshot. Retry that read once. Never replay cursor or storage I/O errors.
     if (!request.eventFilters || request.cursor !== undefined
       || error?.code !== 'SESSION_QUERY_PERSISTENCE_FAILED' || error.cause !== undefined) throw error
-    return sessionQuery.searchSessions(request)
+    return sessionQuery.searchSessions(request, exec)
   }
 }
 
 // listSessions is newest first. Only an explicit Web search may opt into
 // scanning, and each click reads at most one page of scoped sessions.
-async function scanMessages(sessionQuery, workspaceId, query, limit, cursor, isHidden) {
+async function scanMessages(sessionQuery, workspaceId, query, limit, cursor, isHidden, signal) {
   if (typeof sessionQuery.listSessions !== 'function') {
     throw new LedgerError('session_query_unavailable', 'ctx.sessionQuery.listSessions is required for a scoped scan')
   }
-  const records = await sessionQuery.listSessions()
+  const records = await sessionQuery.listSessions(signal)
+  signal?.throwIfAborted()
   const ids = records
     .filter(record => workspaceKey(record.header) === workspaceId)
     .map(record => record.header.id)
@@ -46,8 +50,10 @@ async function scanMessages(sessionQuery, workspaceId, query, limit, cursor, isH
   const batch = ids.slice(start, start + limit)
   const items = []
   for (const sessionId of batch) {
+    // filterEvents has no cancellation parameter on older or current Hosts.
+    signal?.throwIfAborted()
     const matches = await sessionQuery.filterEvents(sessionId, [messages, { kind: 'text', text: query }])
-    const latest = await firstVisible(matches.slice(-alternativesLimit).reverse(), sessionId, isHidden)
+    const latest = await firstVisible(matches.slice(-alternativesLimit).reverse(), sessionId, isHidden, signal)
     if (latest) items.push({ sessionId, eventSeq: latest.seq })
   }
   const scanned = start + batch.length
@@ -90,15 +96,18 @@ export function createHarnessSessionQueryAdapter(sessionQuery, { extractText = d
   // On recent Hosts readEvent enumerates the corpus for each result. An
   // observation resolves just the matched session and pins its revision.
   // Keep candidate creation and promotion on their independent exact reads.
-  async function readSource({ sessionId, seq, workspaceId, forSearch, onSessionTitle }) {
+  async function readSource({ sessionId, seq, workspaceId, forSearch, onSessionTitle, signal }) {
+    signal?.throwIfAborted()
     if (forSearch && rangeReads !== false) {
-      const view = await sessionQuery.observeSession(sessionId, { projectionMode: 'none' })
+      const view = await sessionQuery.observeSession(sessionId, { projectionMode: 'none', ...(signal && { signal }) })
       try {
+        signal?.throwIfAborted()
         if (view.header.id !== sessionId || workspaceKey(view.header) !== workspaceId) return
         if (typeof view.data?.readEvents === 'function') {
           rangeReads = true
           if (seq > view.cursor) return
           const [target] = await view.data.readEvents(seq, seq + 1)
+          signal?.throwIfAborted()
           // A null title is definitive. An unavailable or stale projection
           // leaves the Web service free to use its regular batch title read.
           if (target?.seq === seq && onSessionTitle) {
@@ -113,13 +122,15 @@ export function createHarnessSessionQueryAdapter(sessionQuery, { extractText = d
         view[Symbol.dispose]()
       }
     }
-    return sessionQuery.readEvent({ sessionId, seq })
+    return sessionQuery.readEvent({ sessionId, seq }, signal)
   }
 
   return {
     get concurrentSearchReads() { return rangeReads === true },
-    async searchSessions({ query, limit = 20, workspaceId, cursor, messagesOnly = false, isHidden }) {
-      if (messagesOnly && cursor?.snapshot) return scanMessages(sessionQuery, workspaceId, query, limit, cursor, isHidden)
+    async searchSessions({ query, limit = 20, workspaceId, cursor, messagesOnly = false, isHidden, signal }) {
+      signal?.throwIfAborted()
+      const scan = () => scanMessages(sessionQuery, workspaceId, query, limit, cursor, isHidden, signal)
+      if (messagesOnly && cursor?.snapshot) return scan()
       const values = workspaceId === 'unscoped' ? [null, workspaceId] : [workspaceId]
       let page
       try {
@@ -129,11 +140,12 @@ export function createHarnessSessionQueryAdapter(sessionQuery, { extractText = d
           ...(cursor === undefined ? {} : { cursor }),
           ...(messagesOnly ? { eventFilters: [messages] } : {}),
           sessionFilters: [{ kind: 'cwd', values }],
-        })
+        }, signal)
       } catch (error) {
+        signal?.throwIfAborted()
         if (messagesOnly && !cursor && error?.code === 'SESSION_QUERY_SEARCH_DISABLED'
           && typeof sessionQuery.filterEvents === 'function') {
-          return scanMessages(sessionQuery, workspaceId, query, limit, cursor, isHidden)
+          return scan()
         }
         if (['SESSION_QUERY_STALE_CURSOR', 'SESSION_QUERY_INVALID_CURSOR', 'SESSION_QUERY_INDEX_FAILED'].includes(error?.code)) {
           degraded = { code: error.code, reason: error.message }
@@ -142,6 +154,7 @@ export function createHarnessSessionQueryAdapter(sessionQuery, { extractText = d
       }
       const items = []
       for (const { header, bestMatch } of page.items) {
+        signal?.throwIfAborted()
         if (workspaceKey(header) !== workspaceId) continue
         const sessionId = header.id
         let match = bestMatch
@@ -149,11 +162,12 @@ export function createHarnessSessionQueryAdapter(sessionQuery, { extractText = d
           // Grouped search returns one event per session. Only a suppressed
           // winner needs an extra bounded lookup in the same indexed session.
           if (typeof sessionQuery.searchEvents !== 'function') continue
+          signal?.throwIfAborted()
           const alternatives = await sessionQuery.searchEvents({
             sessionId, query, filters: [messages], limit: alternativesLimit,
-          })
+          }, signal && { signal })
           if (alternatives.session?.id !== sessionId || workspaceKey(alternatives.session) !== workspaceId) continue
-          match = await firstVisible(alternatives.items, sessionId, isHidden)
+          match = await firstVisible(alternatives.items, sessionId, isHidden, signal)
           if (!match) continue
         }
         items.push({ workspaceId, sessionId, eventSeq: match.seq, timestamp: isoTime(match.time), snippet: match.snippet })

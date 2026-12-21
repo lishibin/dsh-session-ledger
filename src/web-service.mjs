@@ -69,10 +69,10 @@ function displayTitle(title) {
   return title ? limitText(redactSensitiveText(title), 120) : undefined
 }
 
-async function readMissingTitles(sessionQuery, items, workspaceId, titles) {
+async function readMissingTitles(sessionQuery, items, workspaceId, titles, signal) {
   const missing = items.map(item => item.sessionId).filter(id => !titles.has(id))
   if (!missing.length || !sessionQuery?.readTitleSnapshots) return
-  const results = await sessionQuery.readTitleSnapshots(missing)
+  const results = await sessionQuery.readTitleSnapshots(missing, signal)
   for (const result of results) {
     if (result.status !== 'fulfilled') continue
     const { session, title } = result.value
@@ -87,7 +87,7 @@ export function createWebService({ ledger, workspaceRegistry, sessionQuery, now 
   const pages = references(now, 64)
   const reviews = references(now, 64)
   const forgetReviews = references(now, 64)
-  return async function dispatch(input, webSession) {
+  return async function dispatch(input, webSession, signal) {
     const parsed = command.safeParse(input)
     if (!parsed.success) throw new LedgerError('invalid_input', 'Invalid request')
     const data = parsed.data
@@ -105,11 +105,14 @@ export function createWebService({ ledger, workspaceRegistry, sessionQuery, now 
         const { query, cursor } = data.action === 'more' ? pages.get(scope, data.page) : data
         const titles = new Map()
         const result = await ledger.searchEvidence({
-          workspaceId, query, cursor, limit: 12, messagesOnly: true,
+          workspaceId, query, cursor, limit: 12, messagesOnly: true, signal,
           onSessionTitle: (id, title) => titles.set(id, title),
         })
-        await readMissingTitles(sessionQuery, result.items, workspaceId, titles)
+        signal?.throwIfAborted()
+        await readMissingTitles(sessionQuery, result.items, workspaceId, titles, signal)
+        signal?.throwIfAborted()
         const visible = await ledger.visibleEvidence(result.items)
+        signal?.throwIfAborted()
         return {
           items: visible.map(item => ({
             ...sourceView(item),

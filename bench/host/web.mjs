@@ -33,6 +33,14 @@ export async function connect(entry) {
 }
 
 export async function withHost(profile, phase, sessions, run) {
+  const { metrics, samples, hostReadyMs, load1m } = await observeHost(profile, phase, sessions, run)
+  assert.equal(metrics.length, samples.length, 'Every search requires one Host observation')
+  return metrics.map((metric, i) => ({ ...(i === 0 && { hostReadyMs, load1m }), ...samples[i], ...metric }))
+}
+
+// Overlapping browser requests can finish out of order or be canceled
+// before reaching the Host. Keep these traces separate from page timings.
+export async function observeHost(profile, phase, sessions, run) {
   const { dsh, args, home } = profile
   const ready = join(home, 'ready')
   await rm(ready, { force: true })
@@ -53,8 +61,7 @@ export async function withHost(profile, phase, sessions, run) {
         const load1m = loadavg()[0]
         const samples = await run(entry, started)
         const metrics = (await readFile(join(home, 'metrics.jsonl'), 'utf8')).trim().split('\n').map(line => JSON.parse(line))
-        assert.equal(metrics.length, samples.length, 'Every search requires one Host observation')
-        return metrics.map((metric, i) => ({ ...(i === 0 && { hostReadyMs, load1m }), ...samples[i], ...metric }))
+        return { metrics, samples, hostReadyMs, load1m }
       }
       await delay(10)
     }

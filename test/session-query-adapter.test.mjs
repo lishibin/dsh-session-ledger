@@ -179,7 +179,7 @@ test('only the first Web search retries a transient persistence snapshot failure
   assert.equal(requests.length, 7)
 })
 
-function searchFixture(read) {
+function searchFixture(read, signal) {
   const workspaceId = '/atlas'
   const ids = ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h']
   const visits = []
@@ -195,7 +195,8 @@ function searchFixture(read) {
       }
     },
     async readEvent() { assert.fail('unexpected legacy read') },
-    async observeSession(id) {
+    async observeSession(id, options) {
+      assert.equal(options.signal, signal)
       visits.push(id)
       peak = Math.max(peak, ++active)
       return {
@@ -217,7 +218,7 @@ function searchFixture(read) {
   })
   const ledger = createSessionLedger({ store: new InMemoryLedgerStore(), sessionQuery, confirmationSecret: 'test' })
   const search = (limit, messagesOnly = true) => ledger.searchEvidence({
-    workspaceId, query: 'deploy', messagesOnly, limit,
+    workspaceId, query: 'deploy', messagesOnly, limit, signal,
     onSessionTitle: (id, value) => titles.push([id, value]),
   })
   const forget = async sessionId => {
@@ -284,4 +285,37 @@ test('forgetting before and during a search hides the event and its title', asyn
   const expected = ['a', 'c', 'd', 'e', 'g', 'h']
   assert.deepEqual(page.items.map(item => item.sessionId), expected)
   assert.deepEqual(titles.map(([id]) => id), expected)
+})
+
+test('aborting during a range read drains all leases and publishes no titles', async () => {
+  const controller = new AbortController()
+  const { search, visits, released, titles } = searchFixture(async id => {
+    if (id === 'b') controller.abort()
+    if (id !== 'a') await new Promise(resolve => setImmediate(resolve))
+  }, controller.signal)
+  await assert.rejects(search(8), { name: 'AbortError' })
+  assert.deepEqual(visits, ['a', 'b', 'c', 'd', 'e'])
+  assert.deepEqual(released.sort(), visits)
+  assert.deepEqual(titles, [])
+})
+
+test('forgetting the best match propagates cancellation to the alternative lookup', async () => {
+  const controller = new AbortController()
+  const header = { id: 'first', cwd: '/atlas' }
+  let alternatives = 0
+  const adapter = createHarnessSessionQueryAdapter({
+    async searchSessions() { return { items: [{ header, bestMatch: { seq: 1, time: 1 } }] } },
+    async searchEvents(request, exec) {
+      assert.equal(exec.signal, controller.signal)
+      alternatives++
+      controller.abort()
+      return { session: header, items: [{ seq: 2, time: 2 }] }
+    },
+    async readEvent() { assert.fail('unexpected read') },
+  })
+  await assert.rejects(adapter.searchSessions({
+    workspaceId: header.cwd, query: 'deploy', messagesOnly: true,
+    isHidden: async () => true, signal: controller.signal,
+  }), { name: 'AbortError' })
+  assert.equal(alternatives, 1)
 })

@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
+import { EventEmitter, getEventListeners } from 'node:events'
 import { Readable } from 'node:stream'
 import { test } from 'node:test'
 import { LedgerError } from '../src/errors.mjs'
@@ -11,16 +12,16 @@ const defaults = { 'content-type': 'application/json', 'x-session-ledger': '1' }
 
 async function call({
   admission = auth, headers = defaults, method = 'POST', file = 'api',
-  body = '{}', dispatch = () => ({ ok: true }), routed = [],
+  body = '{}', dispatch = () => ({ ok: true }), routed = [], response = new EventEmitter(),
   handler = createWebHandler({ browserPeer, admit: () => admission }, dispatch),
 } = {}) {
   const req = Object.assign(Readable.from([Buffer.from(body)]), { headers, method, url: '/dsh-session-ledger/' + file })
-  const res = {
+  const res = Object.assign(response, {
     headers: {},
     setHeader(key, value) { this.headers[key] = value },
     writeHead(status, values) { this.status = status; Object.assign(this.headers, values) },
     end(bytes) { this.body = bytes?.toString() },
-  }
+  })
   await handler(req, res, ...routed)
   return res
 }
@@ -42,6 +43,79 @@ test('a disposed legacy browser Peer cannot issue commands', async () => {
   const peer = { signal: AbortSignal.abort() }
   const handler = createWebHandler({ browserPeer: peer, admit: () => ({ peer }) }, () => assert.fail('unexpected dispatch'))
   assert.equal((await call({ handler })).status, 403)
+})
+
+test('only the affected search is aborted on disconnect or owner expiry, without leaking listeners', async () => {
+  for (const action of ['search', 'more']) {
+    for (const stop of ['close', 'revoke', 'complete', 'error']) {
+      const owner = new AbortController()
+      const peer = { signal: owner.signal }
+      const response = new EventEmitter()
+      let signal
+      const handler = createWebHandler({ browserPeer: peer, admit: () => ({ peer }) },
+        async (command, session, cancellation) => {
+          signal = cancellation
+          if (stop === 'revoke') owner.abort()
+          if (stop === 'close') {
+            response.destroyed = true
+            response.emit('close')
+          }
+          if (stop === 'error') throw new Error('test error')
+          signal.throwIfAborted()
+          return { ok: true }
+        })
+      const res = await call({ body: JSON.stringify({ action }), response, handler })
+      assert.equal(res.status, { close: undefined, revoke: 403, complete: 200, error: 500 }[stop])
+      assert.equal(signal.aborted, ['close', 'revoke'].includes(stop))
+      assert.equal(response.listenerCount('close'), 0)
+      assert.equal(getEventListeners(owner.signal, 'abort').length, 0)
+      if (stop === 'close') assert.equal(owner.signal.aborted, false)
+    }
+  }
+})
+
+test('closing a search in one tab leaves another search with the same owner running', async () => {
+  const peer = { signal: new AbortController().signal }
+  const first = new EventEmitter()
+  let started, resume
+  const pending = new Promise(resolve => { started = resolve })
+  const done = new Promise(resolve => { resume = resolve })
+  const handler = createWebHandler({ browserPeer: peer, admit: () => ({ peer }) },
+    async ({ query }, session, signal) => {
+      if (query === 'first') {
+        started()
+        await done
+      } else {
+        first.destroyed = true
+        first.emit('close')
+        resume()
+      }
+      signal.throwIfAborted()
+      return { query }
+    })
+  const previous = call({ handler, response: first, body: '{"action":"search","query":"first"}' })
+  await pending
+  const next = await call({ handler, body: '{"action":"search","query":"next"}' })
+  assert.equal((await previous).body, undefined)
+  assert.equal(next.status, 200)
+  assert.deepEqual(JSON.parse(next.body), { query: 'next' })
+  assert.equal(getEventListeners(peer.signal, 'abort').length, 0)
+})
+
+test('closing the browser cannot cancel an accepted promotion or forget', async () => {
+  for (const action of ['confirm', 'confirmForget']) {
+    const response = new EventEmitter()
+    let written = false
+    await call({ response, body: JSON.stringify({ action }), async dispatch(command, session, signal) {
+      assert.equal(signal, undefined)
+      assert.equal(response.listenerCount('close'), 0)
+      response.emit('close')
+      await Promise.resolve()
+      written = true
+      return { ok: true }
+    } })
+    assert.ok(written)
+  }
 })
 
 // Only the protocol prefix is relevant. Admission is stubbed at the route boundary.

@@ -92,15 +92,18 @@ export class SessionLedger {
     else await this.store.put('audit', entry.id, entry)
   }
 
-  async searchEvidence({ workspaceId, query, limit = 20, cursor, messagesOnly = false, onSessionTitle }) {
+  async searchEvidence({ workspaceId, query, limit = 20, cursor, messagesOnly = false, onSessionTitle, signal }) {
     assertWorkspace(workspaceId)
     assertNonEmpty(query, 'query')
     if (!Number.isInteger(limit) || limit < 1 || limit > 100) {
       throw new LedgerError('invalid_input', 'limit must be an integer between 1 and 100')
     }
+    signal?.throwIfAborted()
     await this.recover()
+    signal?.throwIfAborted()
     const response = await this.sessionQuery.searchSessions({
       query, limit, workspaceId,
+      ...(signal && { signal }),
       ...(cursor !== undefined ? { cursor } : {}),
       ...(messagesOnly ? {
         messagesOnly,
@@ -108,15 +111,20 @@ export class SessionLedger {
           Boolean(await this.store.get('forgotten', sourceKey({ workspaceId, sessionId, eventSeq }))),
       } : {}),
     })
+    signal?.throwIfAborted()
     const titles = new Map()
     const readHit = async rawHit => {
+      signal?.throwIfAborted()
       const hit = normalizeHit(rawHit, workspaceId)
       if (!hit || hit.workspaceId !== workspaceId || await this.store.get('forgotten', sourceKey(hit))) return
       let title
+      signal?.throwIfAborted()
       const rawEvent = await this.sessionQuery.readEvent({
         sessionId: hit.sessionId, seq: hit.eventSeq, workspaceId, forSearch: true,
+        ...(signal && { signal }),
         onSessionTitle: onSessionTitle && ((id, value) => { if (id === hit.sessionId) title = value }),
       })
+      signal?.throwIfAborted()
       if (!rawEvent) {
         throw new LedgerError('source_unavailable', `event ${hit.sessionId}:${hit.eventSeq} could not be read`, { hit })
       }
@@ -157,7 +165,9 @@ export class SessionLedger {
         if (result.value) evidence.push(result.value)
       }
     }
+    signal?.throwIfAborted()
     const items = await this.visibleEvidence(evidence)
+    signal?.throwIfAborted()
     for (const item of items) {
       if (titles.has(item)) onSessionTitle(item.sessionId, titles.get(item))
     }

@@ -49,6 +49,56 @@ function fixture(overrides = {}, adapterOptions) {
   return { event, sessionQuery, records, dispatch, call, search, draft, ledger, start, tick(ms) { now += ms } }
 }
 
+test('abandoned searches cannot retry an unstable snapshot, scan more sessions or issue references', async () => {
+  const input = { action: 'search', workspace: 'atlas', query: 'rollback' }
+  for (const phase of ['before', 'retry', 'scan', 'legacy', 'titles']) {
+    const controller = new AbortController()
+    const { signal } = controller
+    const calls = []
+    const { dispatch, sessionQuery, records } = fixture()
+    const search = sessionQuery.searchSessions
+    const read = sessionQuery.readEvent
+    sessionQuery.searchSessions = async (request, exec) => {
+      calls.push('search')
+      assert.equal(exec.signal, signal)
+      assert.ok(!('signal' in request))
+      if (phase === 'retry') {
+        controller.abort()
+        throw Object.assign(new Error(), { code: 'SESSION_QUERY_PERSISTENCE_FAILED' })
+      }
+      if (phase === 'scan') throw Object.assign(new Error(), { code: 'SESSION_QUERY_SEARCH_DISABLED' })
+      return search(request)
+    }
+    sessionQuery.listSessions = async abort => {
+      assert.equal(abort, signal)
+      return [records[0], { header: { ...records[0].header, id: 'second' } }]
+    }
+    sessionQuery.filterEvents = async () => {
+      calls.push('filter')
+      controller.abort()
+      return []
+    }
+    sessionQuery.readEvent = async (request, abort) => {
+      calls.push('read')
+      assert.equal(abort, signal)
+      if (phase === 'legacy') controller.abort()
+      return read(request)
+    }
+    sessionQuery.readTitleSnapshots = async (ids, abort) => {
+      calls.push('titles')
+      assert.equal(abort, signal)
+      controller.abort()
+      return []
+    }
+    if (phase === 'before') controller.abort()
+    await assert.rejects(dispatch(input, 'owner', signal), { name: 'AbortError' })
+    assert.deepEqual(calls, {
+      before: [], retry: ['search'], scan: ['search', 'filter'],
+      legacy: ['search', 'read'], titles: ['search', 'read', 'titles'],
+    }[phase])
+  }
+})
+
 test('Web responses expose only safe sources and the reviewed memory', async () => {
   const { dispatch, call, draft, search, ledger } = fixture()
   const workspaces = await dispatch({ action: 'workspaces' })
