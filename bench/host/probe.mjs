@@ -171,6 +171,7 @@ export function observe(ctx, home, sessions) {
       return page
     } catch (error) {
       sample.errorCode = error.code ?? 'unknown'
+      if (args[0]?.signal?.aborted) sample.cancelled = true
       throw error
     } finally {
       sample.evidenceMs = performance.now() - start

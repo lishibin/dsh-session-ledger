@@ -179,7 +179,7 @@ test('only the first Web search retries a transient persistence snapshot failure
   assert.equal(requests.length, 7)
 })
 
-function searchFixture(read) {
+function searchFixture(read, signal) {
   const workspaceId = '/atlas'
   const ids = ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h']
   const visits = []
@@ -195,7 +195,8 @@ function searchFixture(read) {
       }
     },
     async readEvent() { assert.fail('unexpected legacy read') },
-    async observeSession(id) {
+    async observeSession(id, options) {
+      assert.equal(options.signal, signal)
       visits.push(id)
       peak = Math.max(peak, ++active)
       return {
@@ -217,7 +218,7 @@ function searchFixture(read) {
   })
   const ledger = createSessionLedger({ store: new InMemoryLedgerStore(), sessionQuery, confirmationSecret: 'test' })
   const search = (limit, messagesOnly = true) => ledger.searchEvidence({
-    workspaceId, query: 'deploy', messagesOnly, limit,
+    workspaceId, query: 'deploy', messagesOnly, limit, signal,
     onSessionTitle: (id, value) => titles.push([id, value]),
   })
   const forget = async sessionId => {
@@ -284,4 +285,128 @@ test('forgetting before and during a search hides the event and its title', asyn
   const expected = ['a', 'c', 'd', 'e', 'g', 'h']
   assert.deepEqual(page.items.map(item => item.sessionId), expected)
   assert.deepEqual(titles.map(([id]) => id), expected)
+})
+
+test('aborting during a range read drains all leases and publishes no titles', async () => {
+  const controller = new AbortController()
+  const { search, visits, released, titles } = searchFixture(async id => {
+    if (id === 'b') controller.abort()
+    if (id !== 'a') await new Promise(resolve => setImmediate(resolve))
+  }, controller.signal)
+  await assert.rejects(search(8), { name: 'AbortError' })
+  assert.deepEqual(visits, ['a', 'b', 'c', 'd', 'e'])
+  assert.deepEqual(released.sort(), visits)
+  assert.deepEqual(titles, [])
+})
+
+test('forgetting the best match propagates cancellation to the alternative lookup', async () => {
+  const controller = new AbortController()
+  const header = { id: 'first', cwd: '/atlas' }
+  let alternatives = 0
+  const adapter = createHarnessSessionQueryAdapter({
+    async searchSessions() { return { items: [{ header, bestMatch: { seq: 1, time: 1 } }] } },
+    async searchEvents(request, exec) {
+      assert.equal(exec.signal, controller.signal)
+      alternatives++
+      controller.abort()
+      return { session: header, items: [{ seq: 2, time: 2 }] }
+    },
+    async readEvent() { assert.fail('unexpected read') },
+  })
+  await assert.rejects(adapter.searchSessions({
+    workspaceId: header.cwd, query: 'deploy', messagesOnly: true,
+    isHidden: async () => true, signal: controller.signal,
+  }), { name: 'AbortError' })
+  assert.equal(alternatives, 1)
+})
+
+function scanFixture() {
+  const workspaceId = '/atlas'
+  const records = ['a', 'b', 'c'].map(id => ({ header: { id, cwd: id === 'b' ? '/boreal' : workspaceId } }))
+  const events = [{ seq: 0 }, { seq: 1 }]
+  const calls = []
+  const controller = new AbortController()
+  const request = { query: 'policy', limit: 1, workspaceId, messagesOnly: true, signal: controller.signal }
+  const queryTools = {
+    assertSessionHeadersCompatible(listed, observed) {
+      calls.push('header')
+      assert.deepEqual(listed, observed)
+    },
+    buildSessionEventSearchDocuments(id, log) {
+      calls.push('build-' + id)
+      assert.equal(log, events)
+      return log
+    },
+    filterSessionEventDocuments(documents, filters) {
+      calls.push('filter')
+      assert.deepEqual(filters, [
+        { kind: 'type', values: ['user/message', 'assistant/message'] },
+        { kind: 'text', text: 'policy' },
+      ])
+      return documents
+    },
+  }
+  const data = {
+    async readEvents(start, end) {
+      calls.push('range')
+      assert.deepEqual([start, end], [0, 2])
+      return events
+    },
+  }
+  const service = {
+    async searchSessions() {
+      calls.push('search')
+      throw Object.assign(new Error(), { code: 'SESSION_QUERY_SEARCH_DISABLED' })
+    },
+    async listSessions(signal) {
+      calls.push('list')
+      assert.equal(signal, controller.signal)
+      return records
+    },
+    async observeSession(id, options) {
+      calls.push('observe-' + id)
+      assert.deepEqual(options, { projectionMode: 'none', signal: controller.signal })
+      const header = { ...records.find(row => row.header.id === id).header }
+      return { header, cursor: 1, data, [Symbol.dispose]() { calls.push('release') } }
+    },
+    async filterEvents() { assert.fail('unexpected per-session listing') },
+    async readEvent() { assert.fail('unexpected read') },
+  }
+  const adapter = createHarnessSessionQueryAdapter(service, { queryTools })
+  return { request, adapter, controller, calls, data, queryTools, service }
+}
+
+test('scanning uses one scoped list per page and filters a pinned cut with Host predicates', async () => {
+  const { request, adapter, calls } = scanFixture()
+  const first = await adapter.searchSessions({ ...request, isHidden: (id, seq) => id === 'a' && seq === 1 })
+  assert.deepEqual(first.items, [{ sessionId: 'a', eventSeq: 0 }])
+  assert.deepEqual(first.coverage, { scanned: 1, total: 2 })
+  const second = await adapter.searchSessions({ ...request, cursor: first.nextCursor })
+  assert.deepEqual(second.items, [{ sessionId: 'c', eventSeq: 1 }])
+  assert.equal(second.nextCursor, undefined)
+  assert.deepEqual(calls, [
+    'search', 'list', 'observe-a', 'header', 'range', 'build-a', 'filter', 'release',
+    'list', 'observe-c', 'header', 'range', 'build-c', 'filter', 'release',
+  ])
+})
+
+test('a scan releases the cut and stops on a header conflict, read failure or cancellation', async () => {
+  for (const kind of ['conflict', 'read', 'abort']) {
+    const { adapter, request, controller, calls, queryTools, data } = scanFixture()
+    if (kind === 'conflict') queryTools.assertSessionHeadersCompatible = () => { throw new Error('conflict') }
+    if (kind === 'read') data.readEvents = async () => { throw new Error('read') }
+    if (kind === 'abort') data.readEvents = async () => { controller.abort(); return [] }
+    await assert.rejects(adapter.searchSessions({ ...request, limit: 2 }),
+      kind === 'abort' ? { name: 'AbortError' } : { message: kind })
+    assert.deepEqual(calls, ['search', 'list', 'observe-a', ...(kind === 'conflict' ? [] : ['header']), 'release'])
+  }
+})
+
+test('an older Host without observation data uses filterEvents after releasing the first lease', async () => {
+  const { adapter, service, request, calls, data } = scanFixture()
+  delete data.readEvents
+  service.filterEvents = async id => { calls.push('legacy-' + id); return [] }
+  const result = await adapter.searchSessions({ ...request, limit: 2 })
+  assert.deepEqual(result.coverage, { scanned: 2, total: 2 })
+  assert.deepEqual(calls, ['search', 'list', 'observe-a', 'header', 'release', 'legacy-a', 'legacy-c'])
 })

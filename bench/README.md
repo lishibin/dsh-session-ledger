@@ -10,6 +10,8 @@
 | `npm run bench:m7` | 10 万条事件，重启 20 次，记录基线 | `bench/results/m7-latest.json` |
 | `npm run bench:m7 -- --enforce` | 同样的全量实验，并检查 P95 门槛 | `bench/results/m7-latest.json` |
 | `npm run bench:m7 -- --enforce --browser` | 额外用独立重启测量首屏 P95，检查确认保存和原会话跳转 | `bench/results/m7-latest.json` |
+| `npm run bench:m7:burst -- --smoke` | 在 Chrome 中快速连续提交两组查询，核对最终结果 | `bench/results/m7-burst-smoke.json` |
+| `npm run bench:m7:burst` | 10 万事件下连续搜索 20 组，记录末次搜索延迟、取消和实际读取量 | `bench/results/m7-burst.json` |
 | `npm run bench:m7 -- --persistence=jsonl-12 --enforce --browser` | 对照 JSONL 列表读取并发上限 12，沿用同样的测试数据和门槛 | `bench/results/m7-latest-jsonl-12.json` |
 | `npm run bench:m7 -- --persistence=sqlite --enforce --browser` | 使用新的临时 SQLite 会话存储，沿用同样的测试数据和门槛 | `bench/results/m7-latest-sqlite.json` |
 | `npm run bench:m7:memory -- --enforce` | 在当前源码上检查 1 万条记忆下的列表读取时间 | `bench/results/m7-memory.json` |

@@ -11,6 +11,18 @@ function getTable(domain, name) {
   return domain.table(name)
 }
 
+// Deletion follows row IDs. A damaged backup must not redirect a delete to
+// an unrelated row (possibly even one in a different workspace).
+function* storedRows(domain, table, workspaceId) {
+  for (const [key, row] of getTable(domain, table).entries()) {
+    if (workspaceId !== undefined && row.workspaceId !== workspaceId) continue
+    if ((table === 'candidates' || table === 'memories') && key !== row.id) {
+      throw new LedgerError('invalid_store', 'Stored record key does not match its ID')
+    }
+    yield row
+  }
+}
+
 /** Adapt an opened ctx.storageDomain Domain to the core LedgerStore contract. */
 export function createStorageDomainAdapter(domain) {
   if (!domain || typeof domain.table !== 'function') {
@@ -28,20 +40,19 @@ export function createStorageDomainAdapter(domain) {
       return getTable(domain, table).delete(String(key))
     },
     async list(table, workspaceId) {
-      const rows = []
-      for (const [, value] of getTable(domain, table).entries()) {
-        if (workspaceId === undefined || value.workspaceId === workspaceId) rows.push(clone(value))
-      }
-      return rows
+      return Array.from(storedRows(domain, table, workspaceId), clone)
+    },
+    async forgottenEntries() {
+      return Array.from(getTable(domain, 'forgotten').entries(), ([key, row]) => [key, clone(row)])
     },
     // A source page needs the links but never draft wording, confirmation
     // metadata or memory text. Evidence fields are scalar in schema v1.
     async listSourceSnapshots(table, workspaceId) {
       const rows = []
-      for (const [, row] of getTable(domain, table).entries()) {
-        if (row.workspaceId !== workspaceId) continue
+      for (const row of storedRows(domain, table, workspaceId)) {
         const { id, createdAt, status, sourceCandidateId, evidence } = row
-        rows.push({ id, workspaceId, createdAt, status, sourceCandidateId, evidence: evidence.map(source => ({ ...source })) })
+        rows.push({ id, workspaceId: row.workspaceId, createdAt, status, sourceCandidateId,
+          evidence: evidence.map(source => ({ ...source })) })
       }
       return rows
     },

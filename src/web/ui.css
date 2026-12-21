@@ -88,6 +88,7 @@ form .primary { padding: 10px 22px }
 .empty p { color: var(--sub); margin: 8px auto; max-width: 340px; text-wrap: pretty }
 .empty button, .more { margin: 20px auto }
 .loading { text-align: center; margin-top: 50px; color: var(--sub) }
+.loading button { display: flex; margin: 12px auto 0 }
 .summary { margin: 26px 0 14px; color: var(--sub); font-size: 13px }
 .summary strong { color: var(--fg); font-size: 14px }
 article { border-radius: 15px; border: 1px solid var(--border); padding: 20px 22px; margin: 12px auto }

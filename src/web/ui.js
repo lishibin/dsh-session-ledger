@@ -70,12 +70,12 @@ function errorText(error, writing = false) {
   }
 }
 
-async function request(action, data = {}) {
+async function request(action, data = {}, signal = AbortSignal.timeout(30_000)) {
   const payload = action === 'workspaces' ? { action } : { action, workspace: workspace.value, ...data }
   const response = await fetch('./api', {
     method: 'POST', credentials: 'same-origin', redirect: 'error',
     headers: { 'Content-Type': 'application/json', 'X-Session-Ledger': '1' },
-    body: JSON.stringify(payload), signal: AbortSignal.timeout(30000),
+    body: JSON.stringify(payload), signal,
   })
   const body = await response.json()
   if (!response.ok) throw Object.assign(new Error(), { code: body.error })
@@ -116,12 +116,14 @@ function quote(source, target) {
 
 let view = 'sessions'
 let generation = 0
+let activeSearch
 let results
 let filter = 'all'
 let sourcePage = 1
 
 function display() {
   generation++
+  activeSearch?.abort()
   status('#notice')
   search.hidden = view !== 'sessions' || !workspace.value
   for (const tab of tabs) {
@@ -149,14 +151,28 @@ function switchTo(next) {
 
 async function load(action, data, render) {
   const current = ++generation
-  content.replaceChildren(el('p', 'loading', t.loading))
+  activeSearch?.abort()
+  const loading = el('div', 'loading', t.loading)
+  let controller, timeout
+  if (action === 'search' || action === 'more') {
+    // An initial index build or a large append can take over 30 seconds.
+    // Keep it interruptible without changing timeouts on mutations.
+    controller = new AbortController()
+    activeSearch = controller
+    timeout = setTimeout(() => controller.abort(), 180_000)
+    loading.append(button(t.cancelSearch, () => switchTo('sessions')))
+  }
+  content.replaceChildren(loading)
   try {
-    const response = await request(action, data)
+    const response = await request(action, data, controller?.signal)
     if (current === generation) render(response)
   } catch (error) {
     if (current !== generation) return
     const retry = button(t.refresh, error.code === 'workspace_missing' ? init : () => load(action, data, render))
     content.replaceChildren(empty('refresh', errorText(error), '', retry))
+  } finally {
+    clearTimeout(timeout)
+    if (controller === activeSearch) activeSearch = undefined
   }
 }
 

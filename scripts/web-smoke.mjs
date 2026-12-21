@@ -78,6 +78,23 @@ export async function exercise(url, phase) {
       return
     }
     await snapshot(page, restart ? 'restart' : 'home')
+    if (!process.env.LEDGER_UPGRADE_FROM || restart) {
+      stage = 'canceling a slow search without discarding the query'
+      // Submit and cancel within one task, before this tiny fixture can
+      // respond. The following real search must still be usable.
+      const canceled = await panel.locator('#query').evaluate(input => {
+        input.value = 'deployments'
+        input.form.requestSubmit()
+        const stop = document.querySelector('#content .loading button')
+        if (!stop) throw new Error('Search has no cancel action')
+        stop.click()
+        return { focused: document.activeElement === input, query: input.value, label: stop.textContent }
+      })
+      assert.equal(canceled.focused, true)
+      assert.equal(canceled.query, 'deployments')
+      assert.match(canceled.label, /^(取消搜索|Cancel search)$/)
+      await visible('.empty')
+    }
     if (!restart) {
       stage = 'empty results'
       await panel.locator('#query').fill('no-such-message')

@@ -37,6 +37,10 @@ export class InMemoryLedgerStore {
       .map(clone)
   }
 
+  async forgottenEntries() {
+    return clone([...this.#table('forgotten')])
+  }
+
   async appendAudit(entry) {
     const key = `${entry.createdAt}:${entry.id}`
     await this.put('audit', key, entry)

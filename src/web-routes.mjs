@@ -75,7 +75,28 @@ export function createWebHandler(connection, dispatch, webSession = () => undefi
         if (peer.signal?.aborted || (routed && webSession(peer, req) !== session)) {
           return json(res, 403, { error: 'unauthorized' })
         }
-        return json(res, 200, await dispatch(command, session))
+        // A browser can abandon a search during a long index update. Only
+        // cancel reads. A disconnected owner may have confirmed a write.
+        if (command?.action !== 'search' && command?.action !== 'more') {
+          return json(res, 200, await dispatch(command, session))
+        }
+        if (res.destroyed) return
+        const controller = new AbortController()
+        const abort = () => controller.abort()
+        res.once('close', abort)
+        const owner = peer.signal
+        owner?.addEventListener('abort', abort, { once: true })
+        try {
+          const result = await dispatch(command, session, controller.signal)
+          if (res.destroyed) return
+          if (owner?.aborted || (routed && webSession(peer, req) !== session)) {
+            return json(res, 403, { error: 'unauthorized' })
+          }
+          return json(res, 200, result)
+        } finally {
+          res.off('close', abort)
+          owner?.removeEventListener('abort', abort)
+        }
       }
       const asset = assets.get(pathname)
       if (!asset) return json(res, 404, { error: 'not_found' })
@@ -91,6 +112,7 @@ export function createWebHandler(connection, dispatch, webSession = () => undefi
       res.end(req.method === 'HEAD' ? undefined : body)
     } catch (error) {
       if (res.destroyed || res.headersSent) return
+      if (peer?.signal?.aborted) return json(res, 403, { error: 'unauthorized' })
       // No raw exception strings, filesystem paths, search terms or confirmation details.
       if (error instanceof LedgerError && errors.has(error.code)) {
         return json(res, errors.get(error.code), { error: error.code })
