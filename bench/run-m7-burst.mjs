@@ -8,7 +8,7 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { parseArgs } from 'node:util'
 import { withWebProfile } from '../scripts/web-profile.mjs'
 import { launchBrowser, openPanel } from '../scripts/web-smoke.mjs'
-import { fixtureHash, restartQuery, terms, verifyPage, workspaceTitle } from './host/fixture.mjs'
+import { fixtureHash, restartQuery, terms, verifyCards, verifyPage, workspaceTitle } from './host/fixture.mjs'
 import { timings } from './host/report.mjs'
 import { connect, observeHost, withHost } from './host/web.mjs'
 
@@ -43,10 +43,20 @@ async function burst(input, { queries, label, intervalMs }) {
       return rect.width > 0 && rect.height > 0 && rect.top >= 0 && rect.bottom <= innerHeight
     })) continue
     const visibleMs = performance.now() - start
+    const initial = first.querySelector('.excerpt').textContent
+    const id = first.querySelector('.ref bdi').textContent
+    while (!document.querySelector('.summary')) {
+      if (performance.now() - start >= 30_000 || document.querySelector('#content .empty button')) {
+        throw new Error('Incomplete search page')
+      }
+      await new Promise(requestAnimationFrame)
+    }
+    const pageMs = performance.now() - start
     const hits = [...document.querySelectorAll('article')].map(row => ({
       id: row.querySelector('.ref bdi').textContent, text: row.querySelector('.excerpt').textContent,
     }))
-    return { visibleMs, spanMs: start - submitted[0], hits }
+    if (hits[0]?.id !== id || hits[0]?.text !== initial) throw new Error('Unexpected leading source')
+    return { visibleMs, pageMs, spanMs: start - submitted[0], hits }
   }
   throw new Error('No visible source for the last search')
 }
@@ -63,15 +73,7 @@ async function exercise(entry) {
       await panel.locator('#workspace').selectOption({ label })
       const queries = Array.from({ length: size }, (_, j) => terms[(i + j) % terms.length])
       const { hits, ...timing } = await panel.locator('#query').evaluate(burst, { queries, label, intervalMs })
-      assert.equal(hits.length, Math.min(12, sessions / 10))
-      assert.equal(new Set(hits.map(hit => hit.id)).size, hits.length)
-      for (const { id, text } of hits) {
-        assert.match(id, /^session-\d{5}$/)
-        assert.ok(Number(id.slice(8)) < sessions)
-        assert.equal(Number(id.at(-1)), workspace)
-        const query = queries.at(-1)
-        assert.equal(text, 'Review the ' + query + ' policy for ' + id + '-' + (terms.indexOf(query) + 1) + '.')
-      }
+      verifyCards(hits, sessions, { workspace, query: queries.at(-1) })
       samples.push({ workspace, load1m: loadavg()[0], ...timing })
       // Give outstanding responses time to settle outside the measured interval.
       await delay(250)
@@ -104,6 +106,7 @@ await withWebProfile(async profile => {
     completed: metrics.filter(s => s.errorCode === undefined).length,
     listCalls: sum('listCalls'), sourceEventsRead: sum('sourceEventsRead'), indexEventsRead: sum('indexEventsRead'),
     finalSearchMs: timings(samples, 'visibleMs'),
+    finalPageMs: timings(samples, 'pageMs'),
   }
   const report = { generatedAt: new Date().toISOString(), node: process.version, hostVersion, packageSha256,
     sessions, fixtureSha256: fixtureHash(sessions), size, intervalMs, summary, samples, metrics }

@@ -1,4 +1,5 @@
 import { locale, t } from './strings.js'
+import { readSearchResponse } from './search-response.js'
 
 const $ = selector => document.querySelector(selector)
 const workspace = $('#workspace')
@@ -70,15 +71,16 @@ function errorText(error, writing = false) {
   }
 }
 
-async function request(action, data = {}, signal = AbortSignal.timeout(30_000)) {
+async function request(action, data = {}, signal = AbortSignal.timeout(30_000), showFirst) {
   const payload = action === 'workspaces' ? { action } : { action, workspace: workspace.value, ...data }
+  const headers = { 'Content-Type': 'application/json', 'X-Session-Ledger': '1' }
+  if (showFirst) headers.Accept = 'application/x-ndjson, application/json'
   const response = await fetch('./api', {
     method: 'POST', credentials: 'same-origin', redirect: 'error',
-    headers: { 'Content-Type': 'application/json', 'X-Session-Ledger': '1' },
-    body: JSON.stringify(payload), signal,
+    headers, body: JSON.stringify(payload), signal,
   })
-  const body = await response.json()
-  if (!response.ok) throw Object.assign(new Error(), { code: body.error })
+  const body = showFirst ? await readSearchResponse(response, showFirst) : await response.json()
+  if (!response.ok || body.error) throw Object.assign(new Error(), { code: body.error })
   return body
 }
 
@@ -164,8 +166,16 @@ async function load(action, data, render) {
   }
   content.replaceChildren(loading)
   try {
-    const response = await request(action, data, controller?.signal)
-    if (current === generation) render(response)
+    let first
+    const showFirst = action === 'search' ? item => {
+      if (current !== generation || controller.signal.aborted) return
+      first = item
+      loading.classList.add('remaining')
+      loading.firstChild.textContent = t.checking
+      content.append(resultCard(item, data.query))
+    } : undefined
+    const response = await request(action, data, controller?.signal, showFirst)
+    if (current === generation) render(response, first)
   } catch (error) {
     if (current !== generation) return
     const retry = button(t.refresh, error.code === 'workspace_missing' ? init : () => load(action, data, render))
@@ -182,32 +192,57 @@ function runSearch(next) {
   status('#notice')
   if (!next) results = undefined
   const previous = results?.items ?? []
-  load(next ? 'more' : 'search', next ? { page: next } : { query: term }, page => {
+  load(next ? 'more' : 'search', next ? { page: next } : { query: term }, (page, first) => {
     results = { ...page, query: term, items: previous.concat(page.items) }
-    renderResults()
+    renderResults(first)
   })
 }
 
-function excerpt(text) {
+function excerpt(text, queryText) {
   const node = el('p', 'excerpt')
-  const term = results.query.replace(/\s+/g, ' ')
+  const term = queryText.replace(/\s+/g, ' ')
   const at = text.toLowerCase().indexOf(term.toLowerCase())
   if (at < 0) node.textContent = text
   else node.append(text.slice(0, at), el('mark', '', text.slice(at, at + term.length)), text.slice(at + term.length))
   return node
 }
 
-function renderResults() {
+function addSourceActions(controls, item) {
+  controls.append(forgetButton({ source: item.source }), button(t.draft, () => draft(item), 'tinted', 'bookmark'))
+}
+
+function resultHeading(item) {
+  const title = item.title || item.sessionId
+  const heading = el('h2', '', icon('chat'), el('bdi', '', title))
+  heading.title = title
+  return heading
+}
+
+function resultCard(item, term) {
+  // Keep the navigation target out of the row that gains write actions.
+  const controls = el('div', 'source-actions')
+  if (item.source) addSourceActions(controls, item)
+  return el('article', '', el('div', 'result-heading', resultHeading(item), openSession(item)),
+    excerpt(item.snippet, term), el('div', 'row', reference(item), controls))
+}
+
+function renderResults(first) {
   const { items, next, coverage } = results
   const info = coverage ? t.scan(coverage.scanned, coverage.total) : t.indexed
-  content.replaceChildren(el('div', 'summary', el('strong', '', t.results(items.length)), el('span', '', info)))
-  if (!items.length) content.append(empty('search', next ? t.noMore : t.empty, next ? '' : t.tryAgain))
-  for (const item of items) {
-    const heading = el('h2', '', icon('chat'), el('bdi', '', item.title || item.sessionId))
-    const action = button(t.draft, () => draft(item), 'tinted', 'bookmark')
-    const controls = el('div', 'source-actions', openSession(item), forgetButton({ source: item.source }), action)
-    content.append(el('article', '', heading, excerpt(item.snippet), el('div', 'row', reference(item), controls)))
+  const summary = el('div', 'summary', el('strong', '', t.results(items.length)), el('span', '', info))
+  // Preserve the open button and keyboard focus only if the final page still
+  // begins with the exact same source. A concurrent forget can remove it.
+  const keep = first && items[0] && ['sessionId', 'eventSeq', 'eventTime', 'snippet'].every(k => items[0][k] === first[k])
+  if (keep) {
+    content.firstElementChild.replaceWith(summary)
+    const card = content.querySelector('article')
+    if (items[0].title !== first.title) card.querySelector('h2').replaceWith(resultHeading(items[0]))
+    addSourceActions(card.querySelector('.source-actions'), items[0])
+  } else {
+    content.replaceChildren(summary)
   }
+  if (!items.length) content.append(empty('search', next ? t.noMore : t.empty, next ? '' : t.tryAgain))
+  for (const item of items.slice(keep ? 1 : 0)) content.append(resultCard(item, results.query))
   if (next) content.append(button(coverage ? t.older : t.more, () => runSearch(next), 'more'))
 }
 

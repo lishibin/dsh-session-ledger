@@ -87,7 +87,7 @@ export function createWebService({ ledger, workspaceRegistry, sessionQuery, now 
   const pages = references(now, 64)
   const reviews = references(now, 64)
   const forgetReviews = references(now, 64)
-  return async function dispatch(input, webSession, signal) {
+  return async function dispatch(input, webSession, signal, onFirstSource) {
     const parsed = command.safeParse(input)
     if (!parsed.success) throw new LedgerError('invalid_input', 'Invalid request')
     const data = parsed.data
@@ -104,15 +104,27 @@ export function createWebService({ ledger, workspaceRegistry, sessionQuery, now 
       case 'more': {
         const { query, cursor } = data.action === 'more' ? pages.get(scope, data.page) : data
         const titles = new Map()
+        function checkWorkspace() {
+          if (workspaceRegistry.get(data.workspace)?.path !== workspaceId) {
+            throw new LedgerError('workspace_missing', 'The selected workspace changed')
+          }
+        }
         const result = await ledger.searchEvidence({
           workspaceId, query, cursor, limit: 12, messagesOnly: true, signal,
           onSessionTitle: (id, title) => titles.set(id, title),
+          // The early excerpt can open the original, but carries no reference
+          // for drafting or forgetting. Only the complete page issues those.
+          onFirstSource: data.action === 'search' && onFirstSource ? (item, title) => {
+            checkWorkspace()
+            onFirstSource({ ...sourceView(item), title: displayTitle(title) })
+          } : undefined,
         })
         signal?.throwIfAborted()
         await readMissingTitles(sessionQuery, result.items, workspaceId, titles, signal)
         signal?.throwIfAborted()
         const visible = await ledger.visibleEvidence(result.items)
         signal?.throwIfAborted()
+        checkWorkspace()
         return {
           items: visible.map(item => ({
             ...sourceView(item),

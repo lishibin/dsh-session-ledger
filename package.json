@@ -79,6 +79,7 @@
     "bench:m4": "node bench/run-m4.mjs",
     "bench:m7": "node bench/run-m7.mjs",
     "bench:m7:burst": "node bench/run-m7-burst.mjs",
+    "bench:m7:forget": "node bench/run-m7-forget.mjs",
     "bench:m7:memory": "node bench/run-m7-memory.mjs",
     "bench:append": "node bench/append-fixture.mjs",
     "check": "node bench/check-fixture.mjs",

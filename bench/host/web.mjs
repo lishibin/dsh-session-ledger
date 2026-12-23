@@ -4,6 +4,7 @@ import { readFile, rm, writeFile } from 'node:fs/promises'
 import { loadavg } from 'node:os'
 import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
+import { readSearchResponse } from '../../src/web/search-response.js'
 import { workspaceTitle } from './fixture.mjs'
 
 // Use the same local browser authentication path as scripts/host-smoke.mjs.
@@ -16,12 +17,14 @@ export async function connect(entry) {
   const index = await fetch(new URL('/', entry), { headers: { cookie }, signal: AbortSignal.timeout(10_000) })
   assert.equal(index.status, 200)
   await index.arrayBuffer()
-  const call = async command => {
+  const call = async (command, showFirst) => {
+    const headers = { cookie, 'Content-Type': 'application/json', 'X-Session-Ledger': '1' }
+    if (showFirst) headers.Accept = 'application/x-ndjson, application/json'
     const response = await fetch(new URL('/dsh-session-ledger/api', entry), {
-      method: 'POST', headers: { cookie, 'Content-Type': 'application/json', 'X-Session-Ledger': '1' },
+      method: 'POST', headers,
       body: JSON.stringify(command), signal: AbortSignal.timeout(180_000),
     })
-    const result = await response.json()
+    const result = showFirst ? await readSearchResponse(response, showFirst) : await response.json()
     if (!response.ok) throw new Error(command.action + ' HTTP ' + response.status + ' ' + result.error)
     return result
   }

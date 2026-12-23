@@ -46,8 +46,196 @@ function fixture(overrides = {}, adapterOptions) {
   const draft = async () => call('preview', {
     source: (await search()).source, text: 'Use rollback images. secret=nope', kind: 'decision',
   })
-  return { event, sessionQuery, records, dispatch, call, search, draft, ledger, start, tick(ms) { now += ms } }
+  return { event, sessionQuery, records, entries, dispatch, call, search, draft, ledger, start, tick(ms) { now += ms } }
 }
+
+function multipleHits() {
+  const f = fixture()
+  const [first] = f.records
+  const extra = ['second', 'third'].map(id => ({ header: { ...first.header, id } }))
+  f.records.push(...extra)
+  f.sessionQuery.searchSessions = async () => ({
+    items: [first, ...extra].map(({ header }) => ({ header, bestMatch: { seq: 42, time: f.event.time, snippet: 'unverified' } })),
+  })
+  const input = { action: 'search', workspace: 'atlas', query: 'rollback' }
+  f.progressive = (show, signal) => f.dispatch(input, 'owner', signal, show)
+  return f
+}
+
+test('the first excerpt comes from the original event and carries no authority to write', async () => {
+  const { progressive, sessionQuery } = multipleHits()
+  const order = []
+  const read = sessionQuery.readEvent
+  sessionQuery.readEvent = req => {
+    order.push(req.sessionId)
+    return read(req)
+  }
+  let first
+  const page = await progressive(item => {
+    first = item
+    order.push('show')
+  })
+  assert.deepEqual(order, ['atlas-release', 'show', 'second', 'third'])
+  assert.equal(first.sessionId, 'atlas-release')
+  assert.equal(first.eventSeq, 42)
+  assert.match(first.snippet, /Keep rollback/)
+  assert.doesNotMatch(JSON.stringify(first), /unverified|do-not-return|private/)
+  assert.deepEqual(Object.keys(first).sort(), ['eventSeq', 'eventTime', 'sessionId', 'snippet', 'title'])
+  assert.equal(page.items[0].snippet, first.snippet)
+  assert.equal(page.items[0].title, 'Release policy')
+  assert.ok(page.items.every(item => item.source))
+})
+
+test('unindexed progress follows scan order and leaves coverage on the completed page', async () => {
+  const { progressive, sessionQuery } = multipleHits()
+  sessionQuery.searchSessions = async () => {
+    throw Object.assign(new Error(), { code: 'SESSION_QUERY_SEARCH_DISABLED' })
+  }
+  const shown = []
+  sessionQuery.filterEvents = async id => {
+    if (id === 'third') assert.equal(shown[0]?.sessionId, 'atlas-release')
+    return [{ seq: 42 }]
+  }
+  const page = await progressive(item => shown.push(item))
+  assert.deepEqual(shown.map(item => item.sessionId), ['atlas-release'])
+  assert.equal(shown[0].coverage, undefined)
+  assert.equal(shown[0].source, undefined)
+  assert.deepEqual(page.coverage, { scanned: 3, total: 3 })
+  assert.deepEqual(page.items.map(item => item.sessionId), ['atlas-release', 'second', 'third'])
+})
+
+test('a single unindexed hit keeps the plain response even if more sessions remain to scan', async () => {
+  const { progressive, sessionQuery } = multipleHits()
+  sessionQuery.searchSessions = async () => {
+    throw Object.assign(new Error(), { code: 'SESSION_QUERY_SEARCH_DISABLED' })
+  }
+  sessionQuery.filterEvents = async id => id === 'atlas-release' ? [{ seq: 42 }] : []
+  const page = await progressive(assert.fail)
+  assert.deepEqual(page.items.map(item => item.sessionId), ['atlas-release'])
+  assert.deepEqual(page.coverage, { scanned: 3, total: 3 })
+})
+
+async function forgottenHits(...ranks) {
+  const f = multipleHits()
+  const { items } = await f.call('search', { query: 'rollback' })
+  for (const rank of ranks) {
+    const { review } = await f.call('previewForget', { target: { source: items[rank].source } })
+    await f.call('confirmForget', { review })
+  }
+  const order = []
+  const alternative = { ...f.event, seq: 10, text: 'Another rollback decision' }
+  const header = id => f.records.find(row => row.header.id === id).header
+  f.sessionQuery.searchEvents = async ({ sessionId }) => {
+    order.push('lookup ' + sessionId)
+    return { session: header(sessionId), items: [f.event, alternative] }
+  }
+  f.sessionQuery.readEvent = async ({ sessionId, seq }) => {
+    order.push('read ' + sessionId + '/' + seq)
+    return { session: header(sessionId), target: seq === alternative.seq ? alternative : f.event }
+  }
+  return { ...f, order, items }
+}
+
+test('a verified first source is ready before later replacements, without rereading it or changing rank', async () => {
+  for (const leading of [false, true]) {
+    const { progressive, order } = await forgottenHits(...(leading ? [0, 1, 2] : [1, 2]))
+    const page = await progressive(item => {
+      order.push('show')
+      assert.equal(item.source, undefined)
+      assert.match(item.snippet, leading ? /Another rollback/ : /Keep rollback/)
+      assert.doesNotMatch(JSON.stringify(item), /unverified|do-not-return|private/)
+      item.snippet = 'edited'
+    })
+    assert.deepEqual(order, [
+      ...(leading ? ['lookup atlas-release'] : []),
+      'read atlas-release/' + (leading ? 10 : 42), 'show',
+      'lookup second', 'lookup third', 'read second/10', 'read third/10',
+    ])
+    assert.deepEqual(page.items.map(i => [i.sessionId, i.eventSeq]), [
+      ['atlas-release', leading ? 10 : 42], ['second', 10], ['third', 10],
+    ])
+    assert.ok(page.items.every(i => i.source && i.snippet.includes('rollback')))
+  }
+})
+
+test('cancellation at the first excerpt skips later lookups and a concurrent forget removes it from the page', async () => {
+  const { call, progressive, sessionQuery, order, items } = await forgottenHits(1)
+  const controller = new AbortController()
+  await assert.rejects(progressive(() => controller.abort(), controller.signal), { name: 'AbortError' })
+  assert.deepEqual(order, ['read atlas-release/42'])
+  const { review } = await call('previewForget', { target: { source: items[0].source } })
+  const lookup = sessionQuery.searchEvents
+  const shown = []
+  sessionQuery.searchEvents = async request => {
+    assert.deepEqual(shown, ['atlas-release'])
+    await call('confirmForget', { review })
+    return lookup(request)
+  }
+  const page = await progressive(item => shown.push(item.sessionId))
+  assert.deepEqual(shown, ['atlas-release'])
+  assert.deepEqual(page.items.map(i => i.sessionId), ['second', 'third'])
+})
+
+test('a failed replacement does not complete the page and ordinary JSON never prefetches', async () => {
+  const { call, progressive, sessionQuery, order } = await forgottenHits(1)
+  sessionQuery.searchEvents = async () => { throw new Error('lookup failed') }
+  await assert.rejects(call('search', { query: 'rollback' }), /lookup failed/)
+  assert.deepEqual(order, [])
+  await assert.rejects(progressive(item => order.push(item.sessionId)), /lookup failed/)
+  assert.deepEqual(order, ['read atlas-release/42', 'atlas-release'])
+})
+
+test('canceling a scan at its first excerpt avoids reading the remaining sessions', async () => {
+  const { progressive, sessionQuery } = multipleHits()
+  const controller = new AbortController()
+  const scanned = []
+  sessionQuery.searchSessions = async () => {
+    throw Object.assign(new Error(), { code: 'SESSION_QUERY_SEARCH_DISABLED' })
+  }
+  sessionQuery.filterEvents = async id => {
+    scanned.push(id)
+    return [{ seq: 42 }]
+  }
+  await assert.rejects(progressive(() => controller.abort(), controller.signal), { name: 'AbortError' })
+  assert.deepEqual(scanned, ['atlas-release', 'second'])
+})
+
+test('forgetting during a read suppresses the early excerpt, and later forgetting removes it from the page', async () => {
+  for (const forgetAt of ['atlas-release', 'second']) {
+    const { progressive, sessionQuery, call, search } = multipleHits()
+    const { review } = await call('previewForget', { target: { source: (await search()).source } })
+    const read = sessionQuery.readEvent
+    sessionQuery.readEvent = async req => {
+      if (req.sessionId === forgetAt) await call('confirmForget', { review })
+      return read(req)
+    }
+    const shown = []
+    const page = await progressive(item => shown.push(item.sessionId))
+    assert.deepEqual(shown, [forgetAt === 'second' ? 'atlas-release' : 'second'])
+    assert.deepEqual(page.items.map(item => item.sessionId), ['second', 'third'])
+  }
+})
+
+test('early and final output stop when the workspace moves or the search is canceled', async () => {
+  for (const stop of ['early', 'late', 'cancel', 'changed']) {
+    const { progressive, sessionQuery, entries } = multipleHits()
+    const read = sessionQuery.readEvent
+    const controller = new AbortController()
+    const shown = []
+    sessionQuery.readEvent = async req => {
+      const result = await read(req)
+      if (stop === 'changed') result.target = { ...result.target, seq: 21 }
+      if (stop === 'early' || (stop === 'late' && req.sessionId === 'second')) entries[0].path = '/other'
+      return result
+    }
+    await assert.rejects(progressive(item => {
+      shown.push(item.sessionId)
+      if (stop === 'cancel') controller.abort()
+    }, controller.signal), stop === 'cancel' ? { name: 'AbortError' }
+      : { code: stop === 'changed' ? 'evidence_changed' : 'workspace_missing' })
+    assert.deepEqual(shown, ['early', 'changed'].includes(stop) ? [] : ['atlas-release'])
+  }
+})
 
 test('abandoned searches cannot retry an unstable snapshot, scan more sessions or issue references', async () => {
   const input = { action: 'search', workspace: 'atlas', query: 'rollback' }

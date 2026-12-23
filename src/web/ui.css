@@ -89,10 +89,16 @@ form .primary { padding: 10px 22px }
 .empty button, .more { margin: 20px auto }
 .loading { text-align: center; margin-top: 50px; color: var(--sub) }
 .loading button { display: flex; margin: 12px auto 0 }
-.summary { margin: 26px 0 14px; color: var(--sub); font-size: 13px }
+.loading.remaining { display: flex; align-items: center; justify-content: space-between; gap: 10px }
+.loading.remaining button { margin: 0; flex: none }
+.loading.remaining, .summary { min-height: 36px; margin: 19px 0 12px; color: var(--sub); font-size: 13px }
 .summary strong { color: var(--fg); font-size: 14px }
 article { border-radius: 15px; border: 1px solid var(--border); padding: 20px 22px; margin: 12px auto }
 article h2 svg { color: var(--accent) }
+.result-heading { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px }
+.result-heading h2 { min-width: 0; padding-block: 5px }
+.result-heading bdi { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden }
+.result-heading .open { flex: none; font-size: 13px }
 .excerpt, .text { margin: 12px 0 16px; white-space: pre-wrap; font-size: 15px; line-height: 1.75 }
 mark { border-radius: 3px; background: var(--mark); color: inherit }
 .ref, time, .hint, .scope, summary { font-size: 13px; color: var(--sub) }
@@ -147,6 +153,8 @@ footer { margin-top: 22px }
   nav { margin: 16px 0; gap: 14px }
   nav button { font-size: 13px }
   article, dialog { padding: 16px }
+  .loading.remaining, .summary { min-height: 54px }
+  .summary { row-gap: 2px; line-height: 1.3 }
   form { padding-left: 12px; gap: 6px }
   form .primary { padding: 9px 12px }
   article .row, blockquote .row { align-items: flex-start; flex-direction: column }

@@ -267,8 +267,89 @@ test('only bounded JSON POSTs with the panel header reach the service', async ()
   assert.equal(calls, 1)
 })
 
+test('only an initial search that requests progress can receive two response lines', async () => {
+  for (const [action, accept, early] of [
+    ['search', 'application/x-ndjson, application/json', true],
+    ['search', 'application/json', false],
+    ['search', '*/*', false],
+    ['more', 'application/x-ndjson', false],
+    ['preview', 'application/x-ndjson', false],
+  ]) {
+    const lines = []
+    const response = Object.assign(new EventEmitter(), { write(line) { lines.push(line) } })
+    const res = await call({
+      body: JSON.stringify({ action }), headers: { ...defaults, accept }, response,
+      dispatch(input, session, signal, first) {
+        assert.equal(Boolean(first), early)
+        first?.({ snippet: 'first' })
+        first?.({ snippet: 'ignored' })
+        return { items: [] }
+      },
+    })
+    assert.equal(res.status, 200)
+    assert.equal(res.headers['Cache-Control'], 'no-store')
+    assert.equal(res.headers['Content-Type'], (early ? 'application/x-ndjson' : 'application/json') + '; charset=utf-8')
+    assert.deepEqual(lines, early ? ['{"first":{"snippet":"first"}}\n'] : [])
+    assert.equal(res.body, '{"items":[]}' + (early ? '\n' : ''))
+  }
+})
+
+test('a replaced legacy browser without an abort signal cannot receive another result', async () => {
+  for (const before of [true, false]) {
+    const connection = { browserPeer, admit: () => auth }
+    const lines = []
+    const response = Object.assign(new EventEmitter(), { write(line) { lines.push(line) } })
+    const handler = createWebHandler(connection, (input, session, signal, first) => {
+      if (before) connection.browserPeer = {}
+      first({ snippet: 'visible' })
+      connection.browserPeer = {}
+      return { items: ['forbidden'] }
+    })
+    const res = await call({
+      handler, response, body: '{"action":"search"}', headers: { ...defaults, accept: 'application/x-ndjson' },
+    })
+    assert.equal(res.status, before ? 403 : 200)
+    assert.equal(lines.length, before ? 0 : 1)
+    assert.deepEqual(JSON.parse(res.body), { error: 'unauthorized' })
+  }
+})
+
+test('recheck the owner before each line and sanitize failures after the first one', async () => {
+  for (const when of ['before', 'after', 'logout', 'read-error', 'closed']) {
+    let binding = 'original'
+    const owner = new AbortController()
+    const lines = []
+    const response = Object.assign(new EventEmitter(), {
+      write(line) { lines.push(line); this.headersSent = true },
+    })
+    const handler = createWebHandler({}, async (input, session, signal, first) => {
+      if (when === 'before') binding = 'different'
+      first({ snippet: 'visible' })
+      if (when === 'after') binding = 'different'
+      if (when === 'logout') owner.abort()
+      if (when === 'read-error') throw new Error('/private/body')
+      if (when === 'closed') {
+        response.destroyed = true
+        response.emit('close')
+        signal.throwIfAborted()
+      }
+      return { items: ['forbidden'] }
+    }, () => binding)
+    const res = await call({
+      handler, response, routed: [{ signal: owner.signal }],
+      body: '{"action":"search"}', headers: { ...defaults, accept: 'application/x-ndjson' },
+    })
+    assert.equal(res.status, when === 'before' ? 403 : 200)
+    assert.equal(lines.length, when === 'before' ? 0 : 1)
+    if (when === 'closed') assert.equal(res.body, undefined)
+    else assert.deepEqual(JSON.parse(res.body), { error: when === 'read-error' ? 'unavailable' : 'unauthorized' })
+    assert.equal(response.listenerCount('close'), 0)
+    assert.equal(getEventListeners(owner.signal, 'abort').length, 0)
+  }
+})
+
 test('asset allowlist and error envelopes prevent file and diagnostic disclosure', async () => {
-  for (const file of ['', 'ui.css', 'ui.js', 'strings.js']) {
+  for (const file of ['', 'ui.css', 'ui.js', 'strings.js', 'search-response.js']) {
     const asset = await call({ method: 'GET', file })
     assert.equal(asset.status, 200)
     assert.ok(asset.body.length > 0)

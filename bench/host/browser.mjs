@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { launchBrowser, openPanel, snapshot } from '../../scripts/web-smoke.mjs'
-import { restartQuery, terms, verifyPage, workspaceTitle } from './fixture.mjs'
+import { restartQuery, terms, verifyCards, verifyPage, workspaceTitle } from './fixture.mjs'
 import { connect, withHost } from './web.mjs'
 
 export async function firstResult(page, entry, started, { workspace, query }) {
@@ -21,16 +21,28 @@ export async function firstResult(page, entry, started, { workspace, query }) {
     input.dispatchEvent(new Event('input', { bubbles: true }))
     const matches = () => input.value === query && scope.selectedOptions[0]?.label === label
     if (!matches()) throw new Error('Unexpected search form after setup')
+    performance.mark('ledger-armed')
+    button.addEventListener('pointerdown', () => performance.mark('ledger-pointer'), { once: true })
     button.addEventListener('click', () => performance.mark('ledger-search'), { once: true })
     button.form.addEventListener('submit', () => {
       performance.mark('ledger-submit', { detail: matches() })
     }, { once: true, capture: true })
   }, { label, query })
   await submit.click()
-  const clickToVisibleMs = await submit.evaluate(async () => {
+  const { clickToVisibleMs, id, text, point } = await submit.evaluate(async button => {
     const [click] = performance.getEntriesByName('ledger-search')
-    if (!click) throw new Error('Missing click in the search frame')
     const [submission] = performance.getEntriesByName('ledger-submit')
+    if (!click) {
+      // Distinguish a replaced frame from a missed pointer event. Never
+      // resubmit the form or include the query, workspace or URL in the log.
+      throw new Error('Missing click in the search frame ' + JSON.stringify({
+        armed: performance.getEntriesByName('ledger-armed').length > 0,
+        pointerDown: performance.getEntriesByName('ledger-pointer').length > 0,
+        submitted: Boolean(submission),
+        hasQuery: Boolean(document.querySelector('#query')?.value.trim()),
+        workspaceSelected: Boolean(document.querySelector('#workspace')?.value),
+      }))
+    }
     if (!submission) {
       throw new Error('Search click did not submit the form, input present=' +
         Boolean(document.querySelector('#query')?.value.trim()))
@@ -45,7 +57,28 @@ export async function firstResult(page, entry, started, { workspace, query }) {
         if (!node?.checkVisibility({ visibilityProperty: true, opacityProperty: true })) return false
         const rect = node.getBoundingClientRect()
         return rect.height > 0 && rect.width > 0 && rect.top >= 0 && rect.bottom <= innerHeight
-      })) return performance.now() - startTime
+      })) {
+        const elapsed = performance.now() - startTime
+        const id = first.querySelector('.ref bdi').textContent
+        const text = first.querySelector('.excerpt').textContent
+        const rect = first.querySelector('.open').getBoundingClientRect()
+        const point = { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 }
+        if (!document.querySelector('.summary') && first.querySelector('button:not(.open)')) {
+          throw new Error('The first source must be read-only until the page finishes')
+        }
+        // Keep measuring in the same frame clock while returning the first
+        // source immediately to the process timer. Never time a placeholder.
+        button.completePage = (async () => {
+          if (document.querySelector('.summary')) return elapsed
+          while (performance.now() - startTime < 30_000) {
+            await new Promise(requestAnimationFrame)
+            if (document.querySelector('.summary')) return performance.now() - startTime
+            if (document.querySelector('#content .empty button')) break
+          }
+          return null
+        })()
+        return { clickToVisibleMs: elapsed, id, text, point }
+      }
     }
     // Separate an unsubmitted form from HTTP and rendering failures. Keep
     // launcher URLs, inputs, response bodies and source identifiers private.
@@ -62,12 +95,20 @@ export async function firstResult(page, entry, started, { workspace, query }) {
     }))
   })
   const sample = { workspace, clickToVisibleMs, processToVisibleMs: performance.now() - started }
+  sample.clickToPageMs = await submit.evaluate(button => button.completePage)
+  assert.ok(sample.clickToPageMs >= clickToVisibleMs, 'The first source must be followed by a complete page')
   assert.match(await panel.locator('.summary').innerText(), /Most relevant first|按相关度排序/)
   const first = panel.locator('article').first()
+  const stillOpen = await first.locator('.open').evaluate((node, { x, y }) =>
+    document.elementFromPoint(x, y)?.closest('button') === node, point)
+  assert.ok(stillOpen, 'Finishing the page must keep the open button under the pointer')
+  assert.equal(await first.locator('.forget, .tinted').count(), 2)
   const sessionId = await first.locator('.ref bdi').innerText()
+  assert.equal(sessionId, id)
   assert.match(sessionId, /^session-\d{5}$/)
   assert.equal(Number(sessionId.at(-1)), workspace)
   const original = 'Review the ' + query + ' policy for ' + sessionId + '-' + (terms.indexOf(query) + 1) + '.'
+  assert.equal(text, original)
   assert.equal(await first.locator('.excerpt').textContent(), original)
   return { sample, panel, first, original }
 }
@@ -76,7 +117,7 @@ const options = { locale: 'zh-CN', viewport: { width: 1280, height: 820 } }
 
 // Build the same corpus in a dedicated profile. Each timed run uses a new
 // browser context and a new Host, with no previous API search in that Host.
-export async function browserRestarts(profile, sessions, runs) {
+export async function browserRestarts(profile, sessions, runs, checkpoint) {
   console.log('Building separate browser index for', sessions * 100, 'events')
   const [build] = await withHost(profile, 'build', sessions, async entry => {
     const { call, ids } = await connect(entry)
@@ -89,12 +130,18 @@ export async function browserRestarts(profile, sessions, runs) {
   assert.equal(build.indexEventsRead, sessions * 100)
   const browser = await launchBrowser()
   const samples = []
+  const report = { version: browser.version(), build, samples }
   try {
     for (let i = 0; i < runs; i++) {
       const [sample] = await withHost(profile, 'restart', sessions, async (entry, started) => {
         const page = await browser.newPage(options)
         try {
-          const { sample } = await firstResult(page, entry, started, restartQuery(i))
+          const spec = restartQuery(i)
+          const { sample, panel } = await firstResult(page, entry, started, spec)
+          const cards = await panel.locator('article').evaluateAll(rows => rows.map(row => ({
+            id: row.querySelector('.ref bdi').textContent, text: row.querySelector('.excerpt').textContent,
+          })))
+          verifyCards(cards, sessions, spec)
           return [sample]
         } finally {
           await page.close()
@@ -102,8 +149,10 @@ export async function browserRestarts(profile, sessions, runs) {
       })
       console.log('Browser restart', i + 1, sample)
       samples.push(sample)
+      // Save between Hosts, outside the measured search and startup times.
+      if (samples.length < runs) await checkpoint?.(report)
     }
-    return { version: browser.version(), build, samples }
+    return report
   } finally {
     await browser.close()
   }
