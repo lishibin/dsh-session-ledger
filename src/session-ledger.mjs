@@ -92,7 +92,7 @@ export class SessionLedger {
     else await this.store.put('audit', entry.id, entry)
   }
 
-  async searchEvidence({ workspaceId, query, limit = 20, cursor, messagesOnly = false, onSessionTitle, signal }) {
+  async searchEvidence({ workspaceId, query, limit = 20, cursor, messagesOnly = false, onSessionTitle, onFirstSource, signal }) {
     assertWorkspace(workspaceId)
     assertNonEmpty(query, 'query')
     if (!Number.isInteger(limit) || limit < 1 || limit > 100) {
@@ -100,17 +100,6 @@ export class SessionLedger {
     }
     signal?.throwIfAborted()
     await this.recover()
-    signal?.throwIfAborted()
-    const response = await this.sessionQuery.searchSessions({
-      query, limit, workspaceId,
-      ...(signal && { signal }),
-      ...(cursor !== undefined ? { cursor } : {}),
-      ...(messagesOnly ? {
-        messagesOnly,
-        isHidden: async (sessionId, eventSeq) =>
-          Boolean(await this.store.get('forgotten', sourceKey({ workspaceId, sessionId, eventSeq }))),
-      } : {}),
-    })
     signal?.throwIfAborted()
     const titles = new Map()
     const readHit = async rawHit => {
@@ -152,9 +141,44 @@ export class SessionLedger {
       return item
     }
 
+    const showFirst = async items => {
+      const [first] = await this.visibleEvidence(items)
+      signal?.throwIfAborted()
+      if (first) {
+        onFirstSource({ ...first }, titles.get(first))
+        onFirstSource = undefined
+      }
+    }
+    // A slow provider may yield the first ranked hit while still building
+    // its page. Use the same exact read and visibility checks as a batch.
+    let firstRead
+    const onFirstHit = async hit => {
+      if (firstRead) return
+      const item = await readHit(hit)
+      firstRead = { hit, item }
+      if (item) await showFirst([item])
+    }
+    const response = await this.sessionQuery.searchSessions({
+      query, limit, workspaceId,
+      ...(signal && { signal }),
+      ...(cursor !== undefined ? { cursor } : {}),
+      ...(messagesOnly ? {
+        messagesOnly,
+        ...(onFirstSource && cursor === undefined && limit > 1 ? { onFirstHit } : {}),
+        isHidden: async (sessionId, eventSeq) =>
+          Boolean(await this.store.get('forgotten', sourceKey({ workspaceId, sessionId, eventSeq }))),
+      } : {}),
+    })
+    signal?.throwIfAborted()
     const hits = asArray(response)
     const evidence = []
-    for (let start = 0; start < hits.length && evidence.length < limit;) {
+    let start = 0
+    // Reuse only the exact hit object returned by this request's adapter.
+    if (firstRead && hits[0] === firstRead.hit) {
+      if (firstRead.item) evidence.push(firstRead.item)
+      start = 1
+    }
+    while (start < hits.length && evidence.length < limit) {
       // Bound open observations and drain them even if an earlier hit fails.
       // Consume in provider order and never read past the remaining page budget.
       const width = messagesOnly && this.sessionQuery.concurrentSearchReads === true ? 4 : 1
@@ -163,6 +187,11 @@ export class SessionLedger {
       for (const result of await Promise.allSettled(batch.map(readHit))) {
         if (result.status === 'rejected') throw result.reason
         if (result.value) evidence.push(result.value)
+      }
+      // Only report a verified hit in provider order. A concurrent forget
+      // can hide the entire batch. The final page checks visibility again.
+      if (onFirstSource && evidence.length && start < hits.length && evidence.length < limit) {
+        await showFirst(evidence)
       }
     }
     signal?.throwIfAborted()

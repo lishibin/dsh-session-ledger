@@ -117,7 +117,9 @@ await withWebProfile(async profile => {
   await mkdir('bench/results', { recursive: true })
   const suffix = persistence === 'default' ? '' : '-' + persistence
   const output = 'bench/results/m7-' + (values.smoke ? 'smoke' : 'latest') + suffix + '.json'
-  const save = () => writeFile(output, JSON.stringify(report, null, 2) + '\n')
+  const save = (data = report) => writeFile(output, JSON.stringify(data, null, 2) + '\n')
+  // An interrupted browser run must never look like a successful API-only run.
+  if (values.browser) report.browserRestarts = { samples: [] }
   await save()
   if (values.browser) {
     // Browser activity can append Host events even without explicitly
@@ -131,7 +133,8 @@ await withWebProfile(async profile => {
     await withWebProfile(async fresh => {
       assert.equal(fresh.version(), pluginVersion)
       await configure(fresh)
-      report.browserRestarts = await ui.browserRestarts(fresh, sessions, runs)
+      report.browserRestarts = await ui.browserRestarts(fresh, sessions, runs,
+        partial => save({ ...report, browserRestarts: partial }))
     }, plugin)
     assert.equal(report.browserRestarts.samples.length, runs)
     report.summary = summarize(report)

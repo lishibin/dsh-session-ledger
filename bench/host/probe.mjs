@@ -147,21 +147,37 @@ export function observe(ctx, home, sessions) {
     }
     return handle
   })
-  wrap(ctx.sessionQuery, 'searchSessions', original => async function (...args) {
-    const scope = calls.getStore()
-    if (!scope) return original.apply(this, args)
-    const start = performance.now()
-    const providerCall = ++scope.sample.providerCalls
-    try {
-      return await calls.run({ ...scope, index: true, providerCall }, () => original.apply(this, args))
-    } finally {
-      scope.sample.providerMs = (scope.sample.providerMs ?? 0) + (performance.now() - start)
-    }
-  })
+  for (const method of ['searchSessions', 'searchEvents']) {
+    if (typeof ctx.sessionQuery[method] !== 'function') continue
+    wrap(ctx.sessionQuery, method, original => async function (...args) {
+      const scope = calls.getStore()
+      if (!scope || scope.index) return original.apply(this, args)
+      const start = performance.now()
+      const providerCall = ++scope.sample.providerCalls
+      if (method === 'searchEvents') scope.sample.replacements++
+      try {
+        return await calls.run({ ...scope, index: true, providerCall }, () => original.apply(this, args))
+      } finally {
+        scope.sample.providerMs = (scope.sample.providerMs ?? 0) + (performance.now() - start)
+      }
+    })
+  }
   wrap(ctx.sessionLedger, 'searchEvidence', original => async function (...args) {
     const sample = {
       indexEventsRead: 0, sourceEventsRead: 0, listCalls: 0, indexLists: [],
-      fixtureReads: 0, extraReads: 0, extraMessagesRead: 0, providerCalls: 0, liveLists: [],
+      fixtureReads: 0, extraReads: 0, extraMessagesRead: 0, providerCalls: 0, replacements: 0, liveLists: [],
+    }
+    // Capture the ordering on the Host. The client may receive multiple
+    // lines in a single chunk, even when the Host published them apart.
+    const request = args[0]
+    if (request?.onFirstSource) {
+      args[0] = {
+        ...request,
+        onFirstSource(...values) {
+          sample.replacementsBeforeFirst = sample.replacements
+          return request.onFirstSource(...values)
+        },
+      }
     }
     const ids = new Set()
     const start = performance.now()

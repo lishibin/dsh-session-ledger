@@ -35,6 +35,9 @@ function listingStats(samples) {
 }
 
 export function summarize({ restarts, warm, browserRestarts }) {
+  if (browserRestarts) {
+    assert.equal(browserRestarts.samples.length, restarts.length, 'Each API restart needs a separate browser restart')
+  }
   return {
     hostReadyMs: timings(restarts, 'hostReadyMs'),
     beforeFirstSearchMs: timings(restarts, 'beforeSearchMs'),
@@ -47,6 +50,9 @@ export function summarize({ restarts, warm, browserRestarts }) {
     memoryMs: timings(restarts, 'memoryMs'),
     ...(browserRestarts && {
       firstVisibleMs: timings(browserRestarts.samples, 'clickToVisibleMs'),
+      // Reports from before progressive rendering only timed the first card.
+      ...(browserRestarts.samples.some(s => s.clickToPageMs !== undefined)
+        ? { firstPageMs: timings(browserRestarts.samples, 'clickToPageMs') } : {}),
       browserProviderMs: timings(browserRestarts.samples, 'providerMs'),
       browserIndexLists: listingStats(browserRestarts.samples),
       browserOutsideProviderMs: outsideProvider(browserRestarts.samples),
@@ -85,6 +91,9 @@ export function validate(report, enforce) {
       assert.equal(s.workspace, restarts[i].workspace)
       assert.equal(s.evidenceCount, Math.min(12, sessions / 10))
       assert.ok(s.processToVisibleMs >= s.clickToVisibleMs, 'Invalid browser timings')
+      if (summary.firstPageMs || s.clickToPageMs !== undefined) {
+        assert.ok(Number.isFinite(s.clickToPageMs) && s.clickToPageMs >= s.clickToVisibleMs, 'Incomplete browser page')
+      }
     }
   }
   const unchanged = [...restarts, ...warm, ...ui]

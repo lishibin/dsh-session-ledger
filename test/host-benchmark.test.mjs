@@ -3,9 +3,20 @@ import { mkdtemp, readFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
-import { addition, history, localized, sessionId, verifyPage, warmQueries } from '../bench/host/fixture.mjs'
+import { addition, history, localized, sessionId, verifyCards, verifyPage, warmQueries } from '../bench/host/fixture.mjs'
 import { observe } from '../bench/host/probe.mjs'
 import { summarize, timings, validate } from '../bench/host/report.mjs'
+
+test('browser checks reject missing, duplicate or stale cards beyond the first result', () => {
+  const make = n => ({ id: sessionId(n), text: 'Review the deployment policy for ' + sessionId(n) + '-1.' })
+  const verify = cards => verifyCards(cards, 40, { workspace: 0, query: 'deployment' })
+  const first = [make(0), make(10), make(20)]
+  verify([...first, make(30)])
+  assert.throws(() => verify(first))
+  for (const last of [make(10), make(31), make(40), { ...make(30), text: 'stale' }]) {
+    assert.throws(() => verify([...first, last]))
+  }
+})
 
 test('M7 counts provider list changes per query without logging identifiers or revisions', async t => {
   const home = await mkdtemp(join(tmpdir(), 'ledger-m7-test-'))
@@ -265,6 +276,17 @@ test('M7 distinguishes startup, query latency, and unexpected scans of unchanged
   report.summary = summarize(report)
   validate(report, true)
   assert.equal(report.summary.firstVisibleMs.p95, 200)
+  assert.equal(report.summary.firstPageMs, undefined)
+  for (const sample of samples) sample.clickToPageMs = 350
+  report.summary = summarize(report)
+  validate(report, true)
+  assert.equal(report.summary.firstPageMs.p95, 350)
+  delete samples[0].clickToPageMs
+  assert.throws(() => summarize(report), /clickToPageMs/)
+  assert.throws(() => validate(report, false), /Incomplete browser page/)
+  samples[0].clickToPageMs = 199
+  assert.throws(() => validate(report, false), /Incomplete browser page/)
+  samples[0].clickToPageMs = 350
   assert.equal(report.summary.browserProviderMs.p95, 19)
   assert.deepEqual(report.summary.firstIndexLists.counts, { 2: 20 })
   assert.deepEqual(report.summary.browserIndexLists, {
@@ -282,10 +304,15 @@ test('M7 distinguishes startup, query latency, and unexpected scans of unchanged
   assert.throws(() => validate(report, false), /outside the fixture/)
   samples[0].indexEventsRead = samples[0].extraReads = 0
   samples[0].clickToVisibleMs = samples[1].clickToVisibleMs = 1000
+  samples[0].clickToPageMs = samples[1].clickToPageMs = 1000
   report.summary = summarize(report)
   assert.throws(() => validate(report, true), /visible source p95/)
   samples.pop()
+  assert.throws(() => summarize(report), /separate browser restart/)
   assert.throws(() => validate(report, false), /separate browser restart/)
+  report.browserRestarts = { samples: [] }
+  assert.throws(() => summarize(report), /separate browser restart/)
+  assert.throws(() => validate(report, true), /separate browser restart/)
   delete report.browserRestarts
   report.restarts[0].webMs = report.restarts[1].webMs = 1000
   report.summary = summarize(report)

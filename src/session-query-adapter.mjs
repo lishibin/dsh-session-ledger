@@ -35,7 +35,9 @@ async function searchPage(sessionQuery, request, signal) {
 
 // listSessions is newest first. Only an explicit Web search may opt into
 // scanning, and each click reads at most one page of scoped sessions.
-async function scanMessages(sessionQuery, scanSession, { workspaceId, query, limit, cursor, isHidden, signal }) {
+async function scanMessages(sessionQuery, scanSession, request) {
+  const { workspaceId, query, limit = 20, cursor, isHidden, signal } = request
+  let { onFirstHit } = request
   if (typeof sessionQuery.listSessions !== 'function') {
     throw new LedgerError('session_query_unavailable', 'ctx.sessionQuery.listSessions is required for a scoped scan')
   }
@@ -50,6 +52,13 @@ async function scanMessages(sessionQuery, scanSession, { workspaceId, query, lim
   const items = []
   for (const header of batch) {
     signal?.throwIfAborted()
+    // Keep a lone hit on the ordinary JSON path. Once there are two,
+    // the first can be verified before we scan the remaining sessions.
+    if (onFirstHit && items.length === 2) {
+      await onFirstHit(items[0])
+      onFirstHit = undefined
+      signal?.throwIfAborted()
+    }
     const sessionId = header.id
     const matches = await scanSession(header, filters, signal)
     signal?.throwIfAborted()
@@ -155,9 +164,11 @@ export function createHarnessSessionQueryAdapter(sessionQuery, {
 
   return {
     get concurrentSearchReads() { return rangeReads === true },
-    async searchSessions({ query, limit = 20, workspaceId, cursor, messagesOnly = false, isHidden, signal }) {
+    async searchSessions(request) {
+      const { query, limit = 20, workspaceId, cursor, messagesOnly = false, isHidden, signal } = request
+      let { onFirstHit } = request
       signal?.throwIfAborted()
-      const scan = () => scanMessages(sessionQuery, scanSession, { workspaceId, query, limit, cursor, isHidden, signal })
+      const scan = () => scanMessages(sessionQuery, scanSession, request)
       if (messagesOnly && cursor?.snapshot) return scan()
       const values = workspaceId === 'unscoped' ? [null, workspaceId] : [workspaceId]
       let page
@@ -191,6 +202,13 @@ export function createHarnessSessionQueryAdapter(sessionQuery, {
           // winner needs an extra bounded lookup in the same indexed session.
           if (typeof sessionQuery.searchEvents !== 'function') continue
           signal?.throwIfAborted()
+          // Each replacement can require a full Host reconciliation. Only
+          // an already resolved higher rank may precede this lookup.
+          if (onFirstHit && items.length) {
+            await onFirstHit(items[0])
+            onFirstHit = undefined
+            signal?.throwIfAborted()
+          }
           const alternatives = await sessionQuery.searchEvents({
             sessionId, query, filters: [messages], limit: alternativesLimit,
           }, signal && { signal })

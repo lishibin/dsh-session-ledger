@@ -88,6 +88,20 @@ export function warmQueries() {
   return queries
 }
 
+export function verifyCards(cards, sessions, { workspace, query }) {
+  const turn = terms.indexOf(query) + 1
+  assert.ok(turn > 0)
+  assert.equal(cards.length, Math.min(12, sessions / 10))
+  assert.equal(new Set(cards.map(card => card.id)).size, cards.length)
+  for (const { id, text } of cards) {
+    assert.match(id, /^session-\d{5}$/)
+    const n = Number(id.slice(8))
+    assert.ok(n < sessions)
+    assert.equal(n % 10, workspace)
+    assert.equal(text, 'Review the ' + query + ' policy for ' + id + '-' + turn + '.')
+  }
+}
+
 export function verifyPage(page, sessions, { workspace, kind, query }) {
   assert.equal(page.coverage, undefined, 'Full-text search must not silently fall back to scanning')
   const count = kind === 'miss' ? 0 : ['rare', 'localized'].includes(kind) ? 1 : Math.min(12, sessions / 10)

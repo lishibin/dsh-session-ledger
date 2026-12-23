@@ -217,8 +217,8 @@ function searchFixture(read, signal) {
     },
   })
   const ledger = createSessionLedger({ store: new InMemoryLedgerStore(), sessionQuery, confirmationSecret: 'test' })
-  const search = (limit, messagesOnly = true) => ledger.searchEvidence({
-    workspaceId, query: 'deploy', messagesOnly, limit, signal,
+  const search = (limit, messagesOnly = true, onFirstSource) => ledger.searchEvidence({
+    workspaceId, query: 'deploy', messagesOnly, limit, signal, onFirstSource,
     onSessionTitle: (id, value) => titles.push([id, value]),
   })
   const forget = async sessionId => {
@@ -241,6 +241,37 @@ test('Web verifies at most four pinned sources at once and returns titles and hi
   assert.deepEqual(page.items.map(item => item.sessionId), expected)
   assert.deepEqual(titles, expected.map(id => [id, 'Title ' + id]))
   assert.equal(page.nextCursor, 'more')
+})
+
+test('progress uses the first still-visible hit in rank order after all leases in the batch close', async () => {
+  const { search, forget, visits, released } = searchFixture(async id => {
+    if (id === 'b') await new Promise(resolve => setImmediate(resolve))
+    if (id === 'd') await forget('a')
+  })
+  // Probe range support. A single batch needs no interim result.
+  await search(1, true, assert.fail)
+  visits.length = released.length = 0
+  const shown = []
+  const page = await search(8, true, (item, title) => {
+    assert.deepEqual(visits, ['a', 'b', 'c', 'd'])
+    assert.equal(released.length, 4)
+    assert.ok(released.indexOf('c') < released.indexOf('b'))
+    shown.push([item.sessionId, title])
+    item.snippet = 'changed by observer'
+  })
+  assert.deepEqual(shown, [['b', 'Title b']])
+  assert.equal(page.items[0].sessionId, 'b')
+  assert.equal(page.items[0].snippet, 'deploy b')
+})
+
+test('a failed first batch never exposes a partial result', async () => {
+  const { search, visits, released } = searchFixture(async id => {
+    if (id === 'c') throw new Error('read failed')
+  })
+  await search(1)
+  await assert.rejects(search(8, true, assert.fail), /read failed/)
+  assert.deepEqual(visits, ['a', 'a', 'b', 'c', 'd'])
+  assert.deepEqual(released.sort(), visits)
 })
 
 test('only Web messages overlap, even after a successful range read', async () => {
