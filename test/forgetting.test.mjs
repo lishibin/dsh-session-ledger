@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { createSessionLedger, InMemoryLedgerStore } from '../src/index.mjs'
+import { sourceKey } from '../src/forgetting.mjs'
 
 const workspaceId = 'atlas'
 const other = 'boreal'
@@ -34,6 +35,42 @@ function fixture() {
   return { ledger, store, start, search, draft, save, sessionQuery, events, reads, tick(ms) { now += ms } }
 }
 
+test('a confirmed forget appends one content-free event scoped to the reviewed source', async () => {
+  const { ledger, store, search, start, tick } = fixture()
+  const [first, second] = (await search()).items
+  const [foreign] = (await search(other)).items
+  const { confirm } = await ledger.previewForget({ workspaceId, source: first })
+  const stale = await ledger.previewForget({ workspaceId, source: first })
+  assert.deepEqual(await store.list('audit'), [])
+  tick(1000)
+  await confirm()
+  await assert.rejects(confirm(), { code: 'expired_reference' })
+  await assert.rejects(stale.confirm(), { code: 'source_forgotten' })
+  const [event] = await store.list('audit', workspaceId)
+  assert.match(event.id, /^forget-[0-9a-f-]{36}$/)
+  assert.match(event.workspaceId, /^sha256:[0-9a-f]{64}$/)
+  assert.deepEqual(event, {
+    id: event.id, action: 'source.forgotten', targetId: sourceKey(first), workspaceId: event.workspaceId,
+    createdAt: '2026-12-18T00:00:01.000Z',
+    details: { schemaVersion: 1, scope: 'workspace-event', primitive: 'ledger-forget', authorizer: 'local-reviewer' },
+  })
+  assert.deepEqual(await store.list('audit'), [event])
+  assert.deepEqual(await store.list('audit', other), [])
+  assert.doesNotMatch(JSON.stringify(event), /atlas|same-session|identical source text|original/)
+  assert.ok(!JSON.stringify(event).includes(first.contentHash))
+
+  // Identical text at another event or in another workspace is a distinct decision.
+  await (await ledger.previewForget({ workspaceId, source: second })).confirm()
+  await (await ledger.previewForget({ workspaceId: other, source: foreign })).confirm()
+  await start().recover()
+  const all = await store.list('audit')
+  assert.deepEqual(all[0], event)
+  assert.deepEqual(all.map(row => row.targetId), [first, second, foreign].map(sourceKey))
+  assert.equal(new Set(all.map(row => row.id)).size, 3)
+  assert.deepEqual(await store.list('audit', workspaceId), all.slice(0, 2))
+  assert.deepEqual(await store.list('audit', other), [all[2]])
+})
+
 test('forget removes whole linked records in every state, keeps unrelated sources and blocks stale evidence', async () => {
   const { store, search, ledger, draft, save, events, reads, tick } = fixture()
   const { items: [source, another] } = await search()
@@ -59,6 +96,7 @@ test('forget removes whole linked records in every state, keeps unrelated source
   assert.equal(plan.multipleSources, true)
   assert.equal((await ledger.listMemories({ workspaceId, includeDeleted: true })).length, 4)
   assert.deepEqual(await store.list('forgotten'), [])
+  const prior = await store.list('audit')
   reads.length = 0
   assert.deepEqual(await plan.confirm(), plan.counts)
   await assert.rejects(plan.confirm(), { code: 'expired_reference' })
@@ -74,6 +112,10 @@ test('forget removes whole linked records in every state, keeps unrelated source
   assert.equal(markers.length, 1)
   assert.deepEqual(Object.keys(markers[0]).sort(), ['createdAt', 'id', 'schemaVersion'])
   assert.match(markers[0].id, /^[a-f0-9]{64}$/)
+  const audit = await store.list('audit')
+  assert.deepEqual(audit.slice(0, -1), prior)
+  assert.equal(audit.at(-1).action, 'source.forgotten')
+  assert.equal(audit.at(-1).targetId, markers[0].id)
   assert.doesNotMatch(JSON.stringify([markers, await store.list('audit')]), /derived rule|same-session|identical source text/)
 
   // A fresh index can return the event under a new generation with different text.
@@ -140,6 +182,7 @@ test('review scope, age and affected records are checked before any destructive 
   await assert.rejects(changed.confirm(), { code: 'forget_changed' })
   assert.equal((await ledger.getCandidate(candidate.id)).state, 'presented')
   assert.deepEqual(await store.list('forgotten'), [])
+  assert.deepEqual((await store.list('audit')).map(row => row.action), ['candidate.created', 'candidate.presented'])
 })
 
 test('a failure before the intent leaves all data untouched', async () => {
@@ -151,6 +194,7 @@ test('a failure before the intent leaves all data untouched', async () => {
   await assert.rejects(plan.confirm(), /storage error/)
   assert.deepEqual(await ledger.listMemories({ workspaceId }), [memory])
   assert.deepEqual(await store.list('forgotten'), [])
+  assert.equal((await store.list('audit')).length, 3)
 })
 
 test('interrupted cleanup blocks reads, then resumes before the next operation', async () => {
@@ -205,23 +249,28 @@ test('competing saves and forget confirmations never leave a newly promoted memo
 })
 
 test('a restart is safe after each durable write in a confirmed forget', async () => {
-  for (let stop = 1; stop <= 5; stop++) {
-    const { search, save, store, ledger, start } = fixture()
+  // Intent, memory, candidate, marker, audit, clear intent.
+  for (let stop = 1; stop <= 6; stop++) {
+    const { search, save, store, ledger, start, tick } = fixture()
     const [source, unaffected] = (await search()).items
     const memory = await save([source])
     await ledger.delete(memory.id)
     const otherMemory = await save([unaffected])
     const { confirm } = await ledger.previewForget({ workspaceId, source })
+    const prior = await store.list('audit')
     let completed = 0
+    let auditWrites = 0
     for (const method of ['put', 'delete']) {
       const write = store[method].bind(store)
       store[method] = async (...args) => {
         const result = await write(...args)
+        if (args[0] === 'audit') auditWrites++
         if (++completed === stop) throw new Error('interrupted after durable write')
         return result
       }
     }
     await assert.rejects(confirm(), /interrupted after durable write/)
+    tick(86400000)
     const next = start()
     await next.recover()
     await next.recover()
@@ -229,8 +278,148 @@ test('a restart is safe after each durable write in a confirmed forget', async (
     assert.deepEqual(await next.listMemories({ workspaceId, includeDeleted: true }), [otherMemory])
     assert.equal((await store.list('forgotten')).length, 1)
     assert.equal(await store.get('forgotten', 'pending'), undefined)
+    const audit = await store.list('audit')
+    assert.equal(auditWrites, 1)
+    assert.deepEqual(audit.slice(0, -1), prior)
+    assert.equal(audit.at(-1).action, 'source.forgotten')
+    assert.equal(audit.at(-1).createdAt, '2026-12-18T00:00:00.000Z')
+    assert.equal(audit.at(-1).targetId, sourceKey(source))
     await assert.rejects(next.getCandidate(memory.sourceCandidateId), { code: 'not_found' })
   }
+})
+
+test('an unavailable audit store blocks reads until the original decision is recorded', async () => {
+  const { search, store, ledger, start, tick } = fixture()
+  const [source, remaining] = (await search()).items
+  const plan = await ledger.previewForget({ workspaceId, source })
+  const put = store.put.bind(store)
+  store.put = (table, ...args) => {
+    if (table === 'audit') throw new Error('audit offline')
+    return put(table, ...args)
+  }
+  await assert.rejects(plan.confirm(), /audit offline/)
+  const pending = await store.get('forgotten', 'pending')
+  assert.equal(pending.id, sourceKey(source))
+  assert.deepEqual(await store.list('audit'), [])
+  await assert.rejects(search(), /audit offline/)
+  await assert.rejects(ledger.exportMemories({ workspaceId }), /audit offline/)
+  // A minimal adapter lists values without exposing table keys.
+  store.forgottenEntries = undefined
+  const restart = start()
+  await assert.rejects(restart.recover(), /audit offline/)
+  store.put = put
+  tick(900000)
+  assert.deepEqual((await restart.searchEvidence({ workspaceId, query: 'source' })).items, [remaining])
+  const events = await store.list('audit')
+  assert.equal(events.length, 1)
+  assert.equal(events[0].id, 'forget-' + pending.auditId)
+  assert.equal(events[0].createdAt, pending.createdAt)
+  assert.equal(await store.get('forgotten', 'pending'), undefined)
+})
+
+test('a silently dropped write never acknowledges a forget or loses a durable intent', async () => {
+  for (const lost of ['intent', 'memories', 'candidates', 'marker', 'audit', 'clear']) {
+    const { search, save, store, ledger, start } = fixture()
+    const [source] = (await search()).items
+    const memory = await save([source])
+    const candidate = await store.get('candidates', memory.sourceCandidateId)
+    const prior = await store.list('audit')
+    const { confirm } = await ledger.previewForget({ workspaceId, source })
+    const put = store.put.bind(store)
+    const remove = store.delete.bind(store)
+    store.put = (table, key, value) => {
+      const step = table === 'audit' ? 'audit' : key === 'pending' ? 'intent' : 'marker'
+      return step === lost ? value : put(table, key, value)
+    }
+    store.delete = (table, key) => (key === 'pending' ? 'clear' : table) === lost ? true : remove(table, key)
+    await assert.rejects(confirm(), { code: 'invalid_store' }, lost)
+    const pending = await store.get('forgotten', 'pending')
+    if (lost === 'intent') {
+      assert.equal(pending, undefined)
+      assert.deepEqual(await store.get('memories', memory.id), memory)
+      assert.deepEqual(await store.get('candidates', candidate.id), candidate)
+      assert.deepEqual(await store.list('forgotten'), [])
+      assert.deepEqual(await store.list('audit'), prior)
+      continue
+    }
+    assert.equal(pending.id, sourceKey(source))
+    store.put = put
+    store.delete = remove
+    await start().recover()
+    assert.deepEqual(await store.list('candidates'), [])
+    assert.deepEqual(await store.list('memories'), [])
+    assert.equal(await store.get('forgotten', 'pending'), undefined)
+    assert.equal((await store.get('forgotten', pending.id)).id, pending.id)
+    const events = (await store.list('audit')).filter(row => row.action === 'source.forgotten')
+    assert.deepEqual(events.map(row => row.id), ['forget-' + pending.auditId])
+  }
+})
+
+test('recovery rejects an invalid intent or a conflicting audit without overwriting history', async () => {
+  const { search, draft, store, ledger, start } = fixture()
+  const [source] = (await search()).items
+  const candidate = await draft([source])
+  const plan = await ledger.previewForget({ workspaceId, source })
+  const remove = store.delete.bind(store)
+  store.delete = (table, key) => key === 'pending' ? false : remove(table, key)
+  await assert.rejects(plan.confirm(), { code: 'invalid_store' })
+  store.delete = remove
+  const pending = await store.get('forgotten', 'pending')
+  const id = 'forget-' + pending.auditId
+  const event = await store.get('audit', id)
+  // An older candidate table must remain untouched until the intent is valid.
+  await store.put('candidates', candidate.id, candidate)
+  for (const bad of [
+    { ...pending, schemaVersion: 1 }, { ...pending, createdAt: 'private text' },
+    { ...pending, workspaceKey: workspaceId }, { ...pending, auditId: candidate.id + '/unsafe' },
+    { ...pending, text: source.snippet },
+  ]) {
+    await store.put('forgotten', 'pending', bad)
+    await assert.rejects(start().recover(), { code: 'invalid_store' })
+    assert.deepEqual(await store.get('candidates', candidate.id), candidate)
+  }
+  await store.put('forgotten', 'pending', pending)
+  const marker = await store.get('forgotten', pending.id)
+  await store.put('forgotten', pending.id, pending)
+  await assert.rejects(start().recover(), { code: 'invalid_store' })
+  assert.deepEqual(await store.get('candidates', candidate.id), candidate)
+  await store.put('forgotten', pending.id, marker)
+  const conflict = { ...event, targetId: '0'.repeat(64) }
+  await store.put('audit', id, conflict)
+  await assert.rejects(start().recover(), { code: 'invalid_store' })
+  assert.deepEqual(await store.get('audit', id), conflict)
+  assert.deepEqual(await store.get('candidates', candidate.id), candidate)
+  await store.put('audit', id, event)
+  await start().recover()
+  assert.equal(await store.get('candidates', candidate.id), undefined)
+  assert.deepEqual(await store.get('audit', id), event)
+})
+
+test('an old pending marker finishes without inventing an audit or attributing it to a new reviewer', async () => {
+  const { search, draft, start, store } = fixture()
+  const [source] = (await search()).items
+  const candidate = await draft([source])
+  const prior = await store.list('audit')
+  const marker = { schemaVersion: 1, id: sourceKey(source), createdAt: candidate.createdAt }
+  await store.put('forgotten', 'pending', marker)
+  await start().recover()
+  await start().recover()
+  assert.deepEqual(await store.list('forgotten'), [marker])
+  assert.deepEqual(await store.list('audit'), prior)
+  assert.equal(await store.get('candidates', candidate.id), undefined)
+})
+
+test('an audit row alone cannot authorize deletion when restoring a backup', async () => {
+  const { search, draft, start, store, ledger } = fixture()
+  const [source] = (await search()).items
+  const candidate = await draft([source])
+  await (await ledger.previewForget({ workspaceId, source })).confirm()
+  const prior = await store.list('audit')
+  await store.delete('forgotten', sourceKey(source))
+  await store.put('candidates', candidate.id, candidate)
+  assert.deepEqual(await start().getCandidate(candidate.id), candidate)
+  assert.deepEqual(await store.list('forgotten'), [])
+  assert.deepEqual(await store.list('audit'), prior)
 })
 
 test('first access reconciles a mixed backup once across markers and workspaces', async () => {

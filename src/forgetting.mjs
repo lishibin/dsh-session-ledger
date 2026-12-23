@@ -1,4 +1,6 @@
+import { isDeepStrictEqual } from 'node:util'
 import { LedgerError } from './errors.mjs'
+import { forgetAudit, forgetIntent, forgottenRecordSchema } from './forget-audit.mjs'
 import { sha256 } from './hash.mjs'
 
 // The event address survives edits and index rebuilds. Never key suppression
@@ -99,28 +101,50 @@ async function linkedRecords(store, keys, workspaceId) {
   return { candidates, memories }
 }
 
-// Delete children first so even a memory with cleared evidence stays reachable.
-async function removeLinked(store, { memories, candidates }) {
-  for (const [table, ids] of [['memories', memories], ['candidates', candidates]]) {
-    for (const id of ids) {
-      if (await store.delete(table, id) === false) {
-        throw new LedgerError('invalid_store', 'Could not remove a linked record')
-      }
-    }
+// Verify each transition through the adapter before taking the next step.
+// In particular a lost intent must never be followed by a destructive write.
+async function putChecked(store, table, key, value) {
+  await store.put(table, key, value)
+  if (!isDeepStrictEqual(await store.get(table, key), value)) {
+    throw new LedgerError('invalid_store', 'Could not persist a forget record')
   }
 }
 
-// All calls run in one Host write queue. The single pending slot is a
-// write-ahead intent: a restart can finish it without retaining any text.
-async function finishForget(store, marker) {
-  await store.put('forgotten', marker.id, marker)
-  await store.delete('forgotten', 'pending')
+async function deleteChecked(store, table, key) {
+  if (await store.delete(table, key) === false || await store.get(table, key) !== undefined) {
+    throw new LedgerError('invalid_store', 'Could not remove a ledger record')
+  }
+}
+
+// Delete children first so even a memory with cleared evidence stays reachable.
+async function removeLinked(store, { memories, candidates }) {
+  for (const [table, ids] of [['memories', memories], ['candidates', candidates]]) {
+    for (const id of ids) await deleteChecked(store, table, id)
+  }
+}
+
+// All calls run in one Host write queue. Keep the intent until the marker
+// and audit entry are durable. A crash after either write must not rewrite it.
+async function finishForget(store, intent, records) {
+  const marker = { schemaVersion: 1, id: intent.id, createdAt: intent.createdAt }
+  const saved = await store.get('forgotten', marker.id)
+  // Pre-audit v1 intents have no attribution. Finish them without inventing it.
+  const audit = intent.schemaVersion === 2 ? forgetAudit(intent) : undefined
+  const recorded = audit && await store.get('audit', audit.id)
+  if ((saved !== undefined && !isDeepStrictEqual(saved, marker))
+    || (recorded !== undefined && !isDeepStrictEqual(recorded, audit))) {
+    throw new LedgerError('invalid_store', 'Conflicting forget records')
+  }
+  await removeLinked(store, records)
+  if (!saved) await putChecked(store, 'forgotten', marker.id, marker)
+  // Use the intent's exact key for both adapters and the minimal get/put store.
+  if (audit && !recorded) await putChecked(store, 'audit', audit.id, audit)
+  await deleteChecked(store, 'forgotten', 'pending')
 }
 
 function checkedKey(key, row) {
-  if (row?.schemaVersion !== 1 || typeof row.createdAt !== 'string'
-    || typeof row.id !== 'string' || !/^[a-f0-9]{64}$/.test(row.id)
-    || (key !== 'pending' && key !== row.id)) {
+  if (!forgottenRecordSchema.safeParse(row).success
+    || (key !== 'pending' && (row.schemaVersion !== 1 || key !== row.id))) {
     throw new LedgerError('invalid_store', 'Invalid forgotten source marker')
   }
   return row.id
@@ -134,8 +158,9 @@ export async function forgottenKeys(store) {
     // A minimal store exposes values only. Confirm each key before acting.
     const pending = await store.get('forgotten', 'pending')
     for (const row of await store.list('forgotten')) {
-      const key = checkedKey(row?.id, row)
-      if (pending?.id !== key) checkedKey(key, await store.get('forgotten', key))
+      const isPending = pending && isDeepStrictEqual(pending, row)
+      const key = checkedKey(isPending ? 'pending' : row?.id, row)
+      if (!isPending) checkedKey(key, await store.get('forgotten', key))
       keys.add(key)
     }
   }
@@ -150,8 +175,10 @@ export async function resumeForgetting(store, firstUse) {
   // the markers are still durable and the next operation retries the pass.
   const keys = firstUse ? await forgottenKeys(store) : new Set()
   if (marker) keys.add(checkedKey('pending', marker))
-  if (keys.size) await removeLinked(store, recordIds(await linkedRecords(store, keys)))
-  if (marker) await finishForget(store, marker)
+  if (!keys.size) return
+  const records = recordIds(await linkedRecords(store, keys))
+  if (marker) await finishForget(store, marker, records)
+  else await removeLinked(store, records)
 }
 
 export async function commitForget(store, workspaceId, id, fingerprint, createdAt) {
@@ -159,9 +186,9 @@ export async function commitForget(store, workspaceId, id, fingerprint, createdA
   if (plan.fingerprint !== fingerprint) {
     throw new LedgerError('forget_changed', 'Linked records changed. Review the impact again.')
   }
-  const marker = { schemaVersion: 1, id, createdAt }
-  await store.put('forgotten', 'pending', marker)
-  await removeLinked(store, plan)
-  await finishForget(store, marker)
+  const intent = forgetIntent(workspaceId, id, createdAt)
+  checkedKey('pending', intent)
+  await putChecked(store, 'forgotten', 'pending', intent)
+  await finishForget(store, intent, plan)
   return plan.counts
 }

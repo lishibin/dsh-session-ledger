@@ -1,4 +1,5 @@
 import { LedgerError } from './errors.mjs'
+import { workspaceFilter } from './forget-audit.mjs'
 
 const tableNames = new Set(['candidates', 'memories', 'audit', 'forgotten'])
 
@@ -14,8 +15,9 @@ function getTable(domain, name) {
 // Deletion follows row IDs. A damaged backup must not redirect a delete to
 // an unrelated row (possibly even one in a different workspace).
 function* storedRows(domain, table, workspaceId) {
+  const matches = workspaceFilter(table, workspaceId)
   for (const [key, row] of getTable(domain, table).entries()) {
-    if (workspaceId !== undefined && row.workspaceId !== workspaceId) continue
+    if (!matches(row)) continue
     if ((table === 'candidates' || table === 'memories') && key !== row.id) {
       throw new LedgerError('invalid_store', 'Stored record key does not match its ID')
     }

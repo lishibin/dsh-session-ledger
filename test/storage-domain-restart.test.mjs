@@ -95,6 +95,8 @@ test('an independent checkpoint rejects rolled-back markers and permits a newer 
   await assert.rejects(stat(noOutput), { code: 'ENOENT' })
   assert.deepEqual(await rolledBack.store.get('memories', saved.id), saved)
   assert.deepEqual(await rolledBack.store.list('forgotten'), [])
+  const audits = await rolledBack.store.list('audit')
+  assert.equal(audits.filter(row => row.action === 'source.forgotten').length, 1)
 
   // Bring back the authoritative markers plus another, newer choice.
   await rolledBack.store.put('forgotten', marker.id, marker)
@@ -112,6 +114,7 @@ test('an independent checkpoint rejects rolled-back markers and permits a newer 
   assert.deepEqual(await again.store.list('candidates'), [])
   assert.deepEqual(await again.store.list('memories'), [])
   await initializeLedger(again, { verifyForgottenFrom: checkpoint })
+  assert.deepEqual(await again.store.list('audit'), audits)
 })
 
 test('checkpoint verification rejects malformed, corrupted and ambiguous files without a purge', async t => {
@@ -221,6 +224,10 @@ test('a retained draft can be forgotten after a restart without a saved memory o
     assert.deepEqual(await plan.confirm(), { candidates: 1, memories: 0, cleared: 0 })
 
     const restored = await restart(createSessionQuery())
+    const [event] = (await restored.store.list('audit', workspaceId)).filter(row => row.action === 'source.forgotten')
+    assert.equal(event.targetId, (await restored.store.list('forgotten'))[0].id)
+    assert.deepEqual(await restored.store.list('audit', 'workspace-b'), [])
+    assert.doesNotMatch(JSON.stringify(event), /discarded rule|workspace-a|session-a|rollback/)
     assert.deepEqual((await restored.listCandidateSources({ workspaceId })).items, [])
     assert.deepEqual((await restored.searchEvidence({ workspaceId, query: 'rollback' })).items, [])
     await assert.rejects(restored.getCandidate(id), { code: 'not_found' })
@@ -259,6 +266,8 @@ test('a three-table v1 domain upgrades in place and finishes an interrupted forg
 
     const upgraded = await restart()
     assert.deepEqual(await upgraded.listMemories({ workspaceId }), [memory])
+    const prior = await upgraded.store.list('audit')
+    assert.equal(prior.length, 3)
     const review = await upgraded.previewForget({ workspaceId, memoryId: memory.id, sourceIndex: 0 })
     const remove = upgraded.store.delete
     upgraded.store.delete = async (table, key) => {
@@ -266,20 +275,46 @@ test('a three-table v1 domain upgrades in place and finishes an interrupted forg
       return remove(table, key)
     }
     await assert.rejects(review.confirm(), /simulated interruption/)
-    assert.ok(await upgraded.store.get('forgotten', 'pending'))
+    const intent = await upgraded.store.get('forgotten', 'pending')
+    assert.equal(intent.schemaVersion, 2)
+    assert.doesNotMatch(JSON.stringify(intent), /workspace-a|session-a|old draft|rollback|confirmation/)
+    assert.deepEqual(await upgraded.store.list('audit'), prior)
     assert.equal((await upgraded.store.list('memories')).length, 0)
     assert.equal((await upgraded.store.list('candidates')).length, 1)
 
+    // Simulate a second outage after the event landed, before clearing the intent.
+    const retry = await restart()
+    const finish = retry.store.delete
+    retry.store.delete = (table, key) => {
+      if (table === 'forgotten' && key === 'pending') throw new Error('interrupted after audit')
+      return finish(table, key)
+    }
+    await assert.rejects(retry.recover(), /interrupted after audit/)
+    assert.deepEqual(await retry.store.get('forgotten', 'pending'), intent)
+    const durableAudit = await retry.store.list('audit')
+    assert.equal(durableAudit.length, prior.length + 1)
+
     const resumed = await restart()
+    resumed.store.put = () => assert.fail('existing marker and event must not be rewritten')
     await resumed.recover()
     assert.equal(await resumed.store.get('forgotten', 'pending'), undefined)
     assert.equal((await resumed.store.list('forgotten')).length, 1)
     assert.deepEqual(await resumed.store.list('candidates'), [])
     assert.deepEqual(await resumed.listMemories({ workspaceId, includeDeleted: true }), [])
-    assert.equal((await resumed.store.list('audit')).length, 3)
+    const audit = await resumed.store.list('audit', workspaceId)
+    assert.deepEqual(audit, durableAudit)
+    assert.deepEqual(audit.filter(row => row.action !== 'source.forgotten'), prior)
+    const recorded = audit.filter(row => row.action === 'source.forgotten')
+    assert.equal(recorded.length, 1)
+    assert.equal(recorded[0].id, 'forget-' + intent.auditId)
+    assert.equal(recorded[0].targetId, intent.id)
+    assert.equal(recorded[0].createdAt, intent.createdAt)
+    assert.deepEqual(await resumed.store.get('forgotten', intent.id),
+      { schemaVersion: 1, id: intent.id, createdAt: intent.createdAt })
 
     const restored = await restart()
     assert.deepEqual((await restored.searchEvidence(search)).items, [])
+    assert.deepEqual(await restored.store.list('audit'), audit)
     await assert.rejects(restored.createCandidate({ workspaceId, proposedText: 'stale', evidence }),
       { code: 'source_forgotten' })
     assert.equal((await restored.sessionQuery.readEvent()).text, 'Keep the previous image available for deployment rollback.')

@@ -33,7 +33,7 @@ const zh = {
     ? '将永久清除 ' + candidates + ' 条候选记录和 ' + memories + ' 条记忆记录。' : '这条消息没有关联的候选记录或记忆。',
   alreadyCleared: n => '其中 ' + n + ' 条记忆已清空正文，这次会一并移除剩余记录。',
   multipleSources: '部分记录还引用了其他消息。这些记录会整条清除，其他消息仍可搜索。',
-  forgetNote: '账本将屏蔽这条消息，阻止再次搜索和保存，并保留屏蔽标记和审计记录。Harness 原会话和已导出的文件不受影响。此操作无法撤销。',
+  forgetNote: '账本将屏蔽这条消息，阻止再次搜索和保存。屏蔽标记和本次审计记录均不含原文。Harness 原会话和已导出的文件不受影响。此操作无法撤销。',
   forgotten: '账本已忘记这条来源。Harness 原会话未更改。', forgetChanged: '关联记录已变动，请重新核对清除范围。',
   confirmRevoke: '确认撤销', confirmDelete: '确认删除', close: '关闭', loading: '正在读取…', cancelSearch: '取消搜索',
   noWorkspaces: '还没有可用的工作区', createWorkspace: '在 Harness 侧栏创建工作区后，点击刷新。',
@@ -81,7 +81,7 @@ const en = {
   alreadyCleared: n => n === 1 ? 'One memory was already cleared. Its remaining record will be removed.'
     : n + ' memories were already cleared. Their remaining records will be removed.',
   multipleSources: 'Some records also cite other messages. These records will be removed in full. The other messages stay searchable.',
-  forgetNote: 'Ledger will block this message from future searches and saves. Ledger keeps audit records and a block marker. Harness sessions and prior exports are unaffected. This cannot be undone.',
+  forgetNote: 'Ledger will block this message from future searches and saves. The block marker and new audit entry omit the message text. Harness sessions and prior exports are unaffected. This cannot be undone.',
   forgotten: 'Source forgotten in Ledger. Harness sessions are unchanged.', forgetChanged: 'Linked records changed. Review the impact again.',
   confirmRevoke: 'Confirm revocation', confirmDelete: 'Confirm deletion', close: 'Close', loading: 'Loading…', cancelSearch: 'Cancel search',
   noWorkspaces: 'No workspace available', createWorkspace: 'Create a workspace in the Harness sidebar, then refresh.',

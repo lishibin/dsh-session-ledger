@@ -63,6 +63,9 @@ async function boot({ home, dsh, args, env }, phase) {
         assert.equal(probe.storage, 'ready')
         assert.equal(probe.confirmation, true)
         assert.equal(probe.memories, 0)
+        if (phase === 'reindex' || phase === 'verified') {
+          assert.match(probe.forgetAuditId, /^forget-/, 'Expected one forget audit linked to the durable marker')
+        }
         const api = new URL('/dsh-session-ledger/api', match[1])
         const anon = await fetch(api, { signal: AbortSignal.timeout(5000) })
         assert.ok([401, 403].includes(anon.status), 'Panel requires authenticated browser access')
@@ -115,8 +118,21 @@ export async function apply(ctx) {
   const matches = process.env.LEDGER_SMOKE_PHASE === 'reindex'
     ? await ctx.sessionQuery.searchSessions({ query: 'deployments', limit: 12 }) : undefined
   const memories = await ctx.sessionLedger.listMemories({ workspaceId: 'smoke-workspace' })
+  let forgetAuditId
+  if (['reindex', 'verified'].includes(process.env.LEDGER_SMOKE_PHASE)) {
+    const store = ctx.sessionLedger.store
+    const markers = await store.list('forgotten')
+    const events = (await store.list('audit')).filter(row => row.action === 'source.forgotten')
+    if (events.length === 1 && markers.length === 1
+      && events[0].targetId === markers[0].id && events[0].createdAt === markers[0].createdAt
+      && events[0].details.scope === 'workspace-event'
+      && !/atlas|deployments|previous image|48 hours/i.test(JSON.stringify(events))) {
+      forgetAuditId = events[0].id
+    }
+  }
   await writeFile(${JSON.stringify(resultPath)}, JSON.stringify({
     storage: health.storage.status,
+    forgetAuditId,
     confirmation: typeof ctx.sessionLedgerConfirmation.request === 'function',
     memories: memories.length,
     originalIndexed: matches?.items.some(hit => hit.header.id === 'atlas-release'),
@@ -144,12 +160,14 @@ export async function apply(ctx) {
     // The SQLite test index is in memory, so a third boot rebuilds it from scratch.
     await profile.patch(withCheckpoint('exportForgottenTo'))
     await boot(profile, 'reindex')
+    const { forgetAuditId } = JSON.parse(await readFile(resultPath, 'utf8'))
     const saved = JSON.parse(await readFile(checkpoint, 'utf8'))
     assert.equal(saved.keys.length, 1, 'Export the source forgotten on the previous boot')
     await rm(resultPath)
     await profile.patch(withCheckpoint('verifyForgottenFrom'))
     await boot(profile, 'verified')
-    console.log('Forgotten-source checkpoint passed: exported one marker and verified it on restart.')
+    assert.equal(JSON.parse(await readFile(resultPath, 'utf8')).forgetAuditId, forgetAuditId)
+    console.log('Forgotten-source checkpoint passed with one marker and one matching audit across both restarts.')
   }
   console.log('Host smoke passed: fresh isolated Web profile, no configured secret, ledger services active, HTTP 200, restart successful.')
 }, upgradeFrom || target || undefined)
