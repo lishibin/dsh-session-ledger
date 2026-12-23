@@ -528,9 +528,17 @@ test('forget requires a scoped, single-use review and invalidates every stale so
     { code: 'expired_reference' })
   await assert.rejects(call('confirm', { review }), { code: 'expired_reference' })
   await assert.rejects(call('confirmForget', { review, target }), { code: 'invalid_input' })
+  await assert.rejects(call('confirmForget', { review, authorizer: 'owner' }), { code: 'invalid_input' })
+  const prior = await ledger.store.list('audit')
   const [win, lose] = await Promise.allSettled([call('confirmForget', { review }), call('confirmForget', { review })])
   assert.deepEqual(win.value, { status: 'forgotten', counts: preview.counts })
   assert.equal(lose.reason.code, 'expired_reference')
+  const audit = await ledger.store.list('audit')
+  assert.deepEqual(audit.slice(0, -1), prior)
+  assert.equal(audit.at(-1).action, 'source.forgotten')
+  const record = JSON.stringify(audit.at(-1))
+  assert.doesNotMatch(record, /do-not-return|rollback|private|atlas|contentHash|fingerprint|host-only/)
+  for (const handle of [review, hit.source, stale.review]) assert.ok(!record.includes(handle))
   await assert.rejects(call('confirm', { review: stale.review }), { code: 'expired_reference' })
   await assert.rejects(call('previewForget', { target }), { code: 'expired_reference' })
   await assert.rejects(dispatch({
@@ -555,6 +563,7 @@ test('source reviews can be canceled, expire, and cannot be supplied with raw ev
     target: { sessionId: hit.sessionId, eventSeq: hit.eventSeq },
   }), { code: 'invalid_input' })
   assert.deepEqual(await ledger.store.list('forgotten'), [])
+  assert.deepEqual(await ledger.store.list('audit'), [])
   assert.equal((await search()).eventSeq, hit.eventSeq)
 })
 
@@ -661,6 +670,37 @@ test('a forget during title lookup cannot restore old Web search results', async
     return []
   }
   assert.equal(await search(), undefined)
+})
+
+test('forgetting identical messages in one session follows event numbers in both search modes', async () => {
+  const { search, call, sessionQuery, records, event, ledger } = fixture()
+  const session = records[0].header
+  const first = { ...event, seq: 1 }
+  const last = { ...event, seq: 4 }
+  sessionQuery.searchSessions = async () => ({ items: [{ header: session, bestMatch: last }] })
+  sessionQuery.searchEvents = async () => ({ session, items: [last, first] })
+  sessionQuery.readEvent = async ({ seq }) => ({ session, target: seq === last.seq ? last : first })
+  const forget = async hit => {
+    const review = await call('previewForget', { target: { source: hit.source } })
+    assert.equal(review.source.eventSeq, hit.eventSeq)
+    await call('confirmForget', { review: review.review })
+  }
+  const original = await search()
+  assert.equal(original.eventSeq, 4)
+  await forget(original)
+  const survivor = await search()
+  assert.equal(survivor.eventSeq, 1)
+  assert.equal(survivor.sessionId, original.sessionId)
+  assert.equal(survivor.snippet, original.snippet)
+  sessionQuery.searchSessions = async () => { throw Object.assign(new Error(), { code: 'SESSION_QUERY_SEARCH_DISABLED' }) }
+  sessionQuery.filterEvents = async () => [first, last]
+  const scan = await search()
+  assert.equal(scan.eventSeq, 1)
+  await forget(scan)
+  assert.equal(await search(), undefined)
+  const rows = await ledger.store.list('audit')
+  assert.deepEqual(rows.map(row => row.action), ['source.forgotten', 'source.forgotten'])
+  assert.notEqual(rows[0].targetId, rows[1].targetId)
 })
 
 test('forgetting one event leaves a different matching message in the same session available', async () => {

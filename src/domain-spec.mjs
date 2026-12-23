@@ -1,5 +1,6 @@
 import { z } from 'zod'
 import { defineDomain, domainTable } from '@deepseek-ai/dsh-storage-domain'
+import { forgottenRecordSchema } from './forget-audit.mjs'
 
 const evidenceSchema = z.object({
   workspaceId: z.string(),
@@ -50,12 +51,6 @@ const memorySchema = z.object({
   schemaVersion: z.literal(1),
 })
 
-const forgottenSchema = z.strictObject({
-  schemaVersion: z.literal(1),
-  id: z.string().regex(/^[a-f0-9]{64}$/),
-  createdAt: z.string(),
-})
-
 const auditSchema = z.object({
   id: z.string(),
   action: z.string(),
@@ -75,6 +70,6 @@ export const sessionLedgerDomainSpec = defineDomain({
     candidates: domainTable(candidateSchema),
     memories: domainTable(memorySchema),
     audit: domainTable(auditSchema),
-    forgotten: domainTable(forgottenSchema),
+    forgotten: domainTable(forgottenRecordSchema),
   },
 })

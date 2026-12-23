@@ -1,3 +1,5 @@
+import { workspaceFilter } from './forget-audit.mjs'
+
 function clone(value) {
   return value === undefined ? undefined : structuredClone(value)
 }
@@ -33,7 +35,7 @@ export class InMemoryLedgerStore {
 
   async list(table, workspaceId) {
     return [...this.#table(table).values()]
-      .filter(row => workspaceId === undefined || row.workspaceId === workspaceId)
+      .filter(workspaceFilter(table, workspaceId))
       .map(clone)
   }
 

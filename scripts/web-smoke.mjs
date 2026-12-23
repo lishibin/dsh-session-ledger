@@ -249,6 +249,7 @@ export async function exercise(url, phase) {
       await visible('dialog .impact')
       assert.match(await panel.locator('dialog .impact').innerText(), /2.*1/)
       assert.match(await panel.locator('dialog .hint').first().innerText(), /already cleared|已清空/)
+      assert.match(await panel.locator('dialog .hint').last().innerText(), /omit the message text|不含原文/)
       await snapshot(page, 'forget-cleared')
       await click('footer .destructive')
       await visible('#notice')

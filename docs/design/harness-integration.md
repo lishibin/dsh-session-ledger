@@ -55,5 +55,5 @@ M3 的确认入口是 `ctx.sessionLedgerConfirmation.request({ candidateId, kind
 - `npm test` 通过官方 `dsh-storage-domain` 和 `dsh-storage-json` 验证持久化与重新打开。
 - `npm run smoke:host` 使用临时 `DSH_HOME` 安装插件、启动真实 Web 服务，检查浏览器权限、API 客户端拒绝和重启。可用 `DSH_BIN` 指定可执行文件。
 - [浏览器测试](../release/m6.md#开发验证)通过真实侧栏验证合成会话搜索、预览、保存、回溯、撤销和删除。
-- [M8 来源遗忘](m8.md)在 v1 存储域增加 `forgotten` 表。服务注册前恢复中断的清理，保留 Harness 原消息和索引。旧版插件不识别屏蔽标记。
+- [M8 来源遗忘](m8.md)在 v1 存储域增加 `forgotten` 表，确认后在原有 `audit` 表单独记录 `source.forgotten`。服务注册前恢复中断的清理和审计写入，保留 Harness 原消息和索引。降级前请先用当前版本完成恢复。
 - [M7 基准](m7.md)使用独立的临时配置与持久化索引，分别测量 Web API 响应和浏览器首屏，并核验重启后的来源和工作区隔离。
