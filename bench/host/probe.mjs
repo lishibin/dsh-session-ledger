@@ -45,7 +45,7 @@ async function populate(ctx, home, phase, sessions) {
 
 // Instrument only public calls inside this disposable Host. Count events
 // returned by storage handles, not bytes on disk or private SQLite writes.
-export function observe(ctx, home, sessions) {
+export function observe(ctx, home, sessions, afterFirstList) {
   const fixtures = new Set(Array.from({ length: sessions }, (_, i) => sessionId(i)))
   const firstTen = new Set(Array.from({ length: 10 }, (_, i) => sessionId(i)))
   const calls = new AsyncLocalStorage()
@@ -79,10 +79,25 @@ export function observe(ctx, home, sessions) {
     }
     return rows
   })
+  // Count overlap with work outside Ledger, including lists already running
+  // when the provider starts. No IDs, call stacks or background results.
+  let active = 0
+  let started = 0
   wrap(ctx.sessionPersistence, 'list', original => async function (...args) {
     const scope = calls.getStore()
-    if (scope) scope.sample.listCalls++
-    if (!scope?.index) return original.apply(this, args)
+    if (!scope) {
+      started++
+      active++
+      try {
+        return await original.apply(this, args)
+      } finally {
+        active--
+      }
+    }
+    scope.sample.listCalls++
+    if (!scope.index) return original.apply(this, args)
+    const alreadyActive = active
+    const before = started
     const start = performance.now()
     let rows
     try {
@@ -101,6 +116,7 @@ export function observe(ctx, home, sessions) {
     // corpus. Compare opaque revisions only within this one provider call.
     const stats = {
       ms: performance.now() - start, providerCall: scope.providerCall, sessions: rows.length,
+      overlappingLists: alreadyActive + (started - before),
       extra: rows.filter(row => !fixtures.has(row.header.id)).length,
     }
     const revisions = new Map(rows.map(row => [row.header.id, row.revision]))
@@ -117,6 +133,13 @@ export function observe(ctx, home, sessions) {
     }
     scope.previous = revisions
     scope.sample.indexLists.push(stats)
+    if (afterFirstList) {
+      const activate = afterFirstList
+      afterFirstList = undefined
+      const begin = performance.now()
+      calls.exit(activate)
+      scope.sample.activationMs = performance.now() - begin
+    }
     return rows
   })
   wrap(ctx.sessionPersistence, 'open', original => async function (id, access, options) {
@@ -174,6 +197,7 @@ export function observe(ctx, home, sessions) {
       args[0] = {
         ...request,
         onFirstSource(...values) {
+          sample.firstSourceMs = performance.now() - start
           sample.replacementsBeforeFirst = sample.replacements
           return request.onFirstSource(...values)
         },
@@ -200,13 +224,18 @@ export function observe(ctx, home, sessions) {
   })
 }
 
-export async function apply(ctx) {
+export function apply(ctx) {
+  return startProbe(ctx)
+}
+
+export async function startProbe(ctx, prepareRestart) {
   const { DSH_HOME: home, LEDGER_TEST_HOME, LEDGER_BENCH_PHASE: phase, LEDGER_BENCH_SESSIONS } = process.env
   assert.ok(home && home === LEDGER_TEST_HOME && basename(home).startsWith('dsh-ledger-'))
   assert.ok(['build', 'restart', 'append', 'localized'].includes(phase))
   const sessions = Number(LEDGER_BENCH_SESSIONS)
   assert.ok([40, 1000].includes(sessions))
   if (phase !== 'restart') await populate(ctx, home, phase, sessions)
-  observe(ctx, home, sessions)
+  const afterFirstList = phase === 'restart' ? await prepareRestart?.(ctx) : undefined
+  observe(ctx, home, sessions, afterFirstList)
   await writeFile(join(home, 'ready'), 'ready')
 }

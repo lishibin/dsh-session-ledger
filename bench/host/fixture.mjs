@@ -88,6 +88,12 @@ export function warmQueries() {
   return queries
 }
 
+// Compare the ordered, visible fields across independent profiles. References
+// are per Web session and cannot be reused or compared after restart.
+function cardDigest(rows) {
+  return createHash('sha256').update(JSON.stringify(rows)).digest('hex')
+}
+
 export function verifyCards(cards, sessions, { workspace, query }) {
   const turn = terms.indexOf(query) + 1
   assert.ok(turn > 0)
@@ -100,6 +106,7 @@ export function verifyCards(cards, sessions, { workspace, query }) {
     assert.equal(n % 10, workspace)
     assert.equal(text, 'Review the ' + query + ' policy for ' + id + '-' + turn + '.')
   }
+  return cardDigest(cards.map(({ id, text }) => [id, text]))
 }
 
 export function verifyPage(page, sessions, { workspace, kind, query }) {
@@ -125,4 +132,5 @@ export function verifyPage(page, sessions, { workspace, kind, query }) {
     assert.ok(item.source)
     assert.ok(item.snippet.toLowerCase().includes(query))
   }
+  return cardDigest(page.items.map(({ sessionId, snippet }) => [sessionId, snippet]))
 }
