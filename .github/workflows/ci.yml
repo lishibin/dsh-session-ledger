@@ -26,7 +26,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        dsh: ['0.2.2-rc.5', '0.2.3-alpha.4', '0.3.0-alpha.1', '0.3.0-rc.1', '0.3.0-rc.3']
+        dsh: ['0.2.2-rc.5', '0.2.3-alpha.4', '0.3.0-alpha.1', '0.3.0-rc.1', '0.3.0-rc.3', '0.3.0-rc.4']
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -60,6 +60,9 @@ jobs:
             LEDGER_UPGRADE_FROM=dsh-session-ledger@0.2.0 npm run smoke:web
           fi
       - name: Check persistent search and source recovery across Host restarts
-        if: matrix.dsh == '0.3.0-rc.3'
-        run: npm run bench:m7 -- --smoke --browser
+        if: matrix.dsh == '0.3.0-rc.3' || matrix.dsh == '0.3.0-rc.4'
+        run: |
+          node --test test/host-browser.test.mjs
+          npm run bench:m7 -- --smoke --browser
+          npm run bench:m7:activation -- --smoke
         timeout-minutes: 8

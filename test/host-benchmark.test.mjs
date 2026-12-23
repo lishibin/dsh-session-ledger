@@ -5,13 +5,21 @@ import { join } from 'node:path'
 import { test } from 'node:test'
 import { addition, history, localized, sessionId, verifyCards, verifyPage, warmQueries } from '../bench/host/fixture.mjs'
 import { observe } from '../bench/host/probe.mjs'
-import { summarize, timings, validate } from '../bench/host/report.mjs'
+import { prepareActivation } from '../bench/host/activation-probe.mjs'
+import { listingStats, summarize, timings, validate, verifyActivationPair } from '../bench/host/report.mjs'
 
 test('browser checks reject missing, duplicate or stale cards beyond the first result', () => {
   const make = n => ({ id: sessionId(n), text: 'Review the deployment policy for ' + sessionId(n) + '-1.' })
   const verify = cards => verifyCards(cards, 40, { workspace: 0, query: 'deployment' })
   const first = [make(0), make(10), make(20)]
-  verify([...first, make(30)])
+  const cards = [...first, make(30)]
+  const items = cards.map(({ id, text }, i) => ({
+    sessionId: id, snippet: text, eventSeq: 1,
+    eventTime: new Date(history(i * 10)[1].time).toISOString(), source: 'opaque-' + i,
+  }))
+  const digest = verifyPage({ items }, 40, { workspace: 0, query: 'deployment', kind: 'frequent' })
+  assert.equal(verify(cards), digest)
+  assert.notEqual(verify([...cards].reverse()), digest)
   assert.throws(() => verify(first))
   for (const last of [make(10), make(31), make(40), { ...make(30), text: 'stale' }]) {
     assert.throws(() => verify([...first, last]))
@@ -57,8 +65,8 @@ test('M7 counts provider list changes per query without logging identifiers or r
   for (const sample of samples) {
     assert.equal(sample.listCalls, 3)
     assert.deepEqual(sample.indexLists.map(({ ms, ...stats }) => stats), [
-      { providerCall: 1, sessions: 2, extra: 2 },
-      { providerCall: 1, sessions: 2, extra: 2, added: 1, removed: 1, revisionChanges: 1 },
+      { providerCall: 1, sessions: 2, extra: 2, overlappingLists: 0 },
+      { providerCall: 1, sessions: 2, extra: 2, overlappingLists: 0, added: 1, removed: 1, revisionChanges: 1 },
     ])
     assert.deepEqual(sample.liveLists, [
       { providerCall: 1, sessions: 2, extra: 1 },
@@ -66,6 +74,116 @@ test('M7 counts provider list changes per query without logging identifiers or r
     ])
     assert.ok(sample.indexLists.every(s => s.ms >= 0))
   }
+})
+
+test('M7 records only outside calls overlapping the provider, even if one rejects', async t => {
+  const home = await mkdtemp(join(tmpdir(), 'ledger-m7-test-'))
+  t.after(() => rm(home, { recursive: true, force: true }))
+  let resume, release
+  const background = new Promise(resolve => { release = resolve })
+  const pending = new Promise(resolve => { resume = resolve })
+  const ctx = {
+    effect: setup => t.after(setup()),
+    sessions: { list: () => [] },
+    sessionPersistence: { async list(wait) { await wait; return [] }, async open() {} },
+    sessionQuery: {
+      async searchSessions() {
+        await ctx.sessionPersistence.list(pending)
+        await ctx.sessionPersistence.list()
+      },
+    },
+    sessionLedger: {
+      async searchEvidence({ onFirstSource }) {
+        await ctx.sessionQuery.searchSessions()
+        onFirstSource()
+        return { items: [] }
+      },
+    },
+  }
+  observe(ctx, home, 40)
+  const outside = ctx.sessionPersistence.list(background)
+  let shown = 0
+  const result = ctx.sessionLedger.searchEvidence({ onFirstSource() { shown++ } })
+  await assert.rejects(ctx.sessionPersistence.list(Promise.reject(new Error('outside'))), /outside/)
+  release()
+  await outside
+  resume()
+  await result
+  const row = JSON.parse(await readFile(join(home, 'metrics.jsonl'), 'utf8'))
+  assert.equal(shown, 1)
+  assert.ok(row.firstSourceMs >= 0 && row.firstSourceMs <= row.evidenceMs)
+  assert.equal(row.listCalls, 2)
+  assert.deepEqual(row.indexLists.map(s => s.overlappingLists), [2, 0])
+  assert.equal(listingStats([row]).queriesWithOverlap, 1)
+})
+
+test('M7 activates once at the chosen boundary, compares ranked pages and permits a Host without retries', async t => {
+  const pair = {}
+  for (const when of ['early', 'late']) {
+    const home = await mkdtemp(join(tmpdir(), 'ledger-m7-test-'))
+    t.after(() => rm(home, { recursive: true, force: true }))
+    const cleanups = []
+    const events = []
+    let live = []
+    const ctx = {
+      effect: setup => cleanups.push(setup()),
+      sessionData: {
+        async open(id) { return { id, async close() { events.push('close') } } },
+      },
+      sessions: {
+        prepare: ({ id }) => ({ id }),
+        enter(session) {
+          events.push('enter')
+          live = [session]
+          return () => events.push('detach')
+        },
+        // This list is part of announcement, outside provider accounting.
+        announce() { ctx.sessions.list() },
+        list: () => live,
+      },
+      sessionPersistence: {
+        async list() {
+          events.push('list')
+          return Array.from({ length: 40 }, (_, i) => ({ header: { id: sessionId(i) }, revision: 1 }))
+        },
+        async open() {},
+      },
+      sessionQuery: {
+        async searchSessions() {
+          ctx.sessions.list()
+          await ctx.sessionPersistence.list()
+          await ctx.sessionPersistence.list()
+          ctx.sessions.list()
+        },
+      },
+      sessionLedger: {
+        async searchEvidence() {
+          await ctx.sessionQuery.searchSessions()
+          return { items: [] }
+        },
+      },
+    }
+    observe(ctx, home, 40, await prepareActivation(ctx, when))
+    await ctx.sessionLedger.searchEvidence()
+    for (const cleanup of cleanups.reverse()) await cleanup()
+    assert.deepEqual(events, when === 'early' ? ['enter', 'list', 'list', 'detach', 'close']
+      : ['list', 'enter', 'list', 'detach', 'close'])
+    const sample = JSON.parse(await readFile(join(home, 'metrics.jsonl'), 'utf8'))
+    assert.equal(sample.liveLists.length, 2)
+    pair[when] = { ...sample, pageSha256: 'a'.repeat(64) }
+  }
+  verifyActivationPair(pair, 40)
+  assert.throws(() => verifyActivationPair({ ...pair, late: { ...pair.late, pageSha256: 'b'.repeat(64) } }, 40),
+    /ranked sources/)
+  assert.throws(() => verifyActivationPair({ ...pair, late: { ...pair.late, indexEventsRead: 1 } }, 40))
+  const bounced = structuredClone(pair)
+  bounced.late.liveLists.push({ sessions: 0, extra: 0, removed: 1, added: 0 }, pair.late.liveLists[1])
+  assert.throws(() => verifyActivationPair(bounced, 40), /Unexpected deactivation/)
+  const duplicate = structuredClone(pair)
+  duplicate.late.liveLists.push(pair.late.liveLists[1])
+  assert.throws(() => verifyActivationPair(duplicate, 40), /Unexpected activation/)
+  pair.late.indexLists[1].revisionChanges = 1
+  assert.throws(() => verifyActivationPair(pair, 40), /Durable snapshot/)
 })
 
 test('M7 distinguishes a failed list from an empty snapshot without recording storage details', async t => {
@@ -276,11 +394,29 @@ test('M7 distinguishes startup, query latency, and unexpected scans of unchanged
   report.summary = summarize(report)
   validate(report, true)
   assert.equal(report.summary.firstVisibleMs.p95, 200)
+  assert.equal(report.summary.armedToVisibleMs, undefined)
   assert.equal(report.summary.firstPageMs, undefined)
+  assert.equal(report.summary.browserFirstSourceMs, undefined)
+  for (const [i, sample] of samples.entries()) {
+    sample.firstSourceMs = 15
+    sample.armedToClickMs = i < 2 ? 110 : 70
+    sample.cardsSha256 = report.restarts[i].cardsSha256 = 'a'.repeat(64)
+  }
+  samples[0].cardsSha256 = 'b'.repeat(64)
+  assert.throws(() => validate(report, false), /ranked sources differ/)
+  delete samples[0].cardsSha256
+  assert.throws(() => validate(report, false))
+  samples[0].cardsSha256 = report.restarts[0].cardsSha256
   for (const sample of samples) sample.clickToPageMs = 350
   report.summary = summarize(report)
   validate(report, true)
+  assert.equal(report.summary.browserFirstSourceMs.p95, 15)
   assert.equal(report.summary.firstPageMs.p95, 350)
+  assert.equal(report.summary.armedToClickMs.p95, 110)
+  assert.equal(report.summary.armedToVisibleMs.p95, 310)
+  delete samples[0].armedToClickMs
+  assert.throws(() => summarize(report), /armedToClickMs/)
+  samples[0].armedToClickMs = 110
   delete samples[0].clickToPageMs
   assert.throws(() => summarize(report), /clickToPageMs/)
   assert.throws(() => validate(report, false), /Incomplete browser page/)

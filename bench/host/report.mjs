@@ -18,7 +18,7 @@ function outsideProvider(samples) {
 // A provider may enumerate the same store several times. Sum successful
 // list calls inside each query before ranking the queries. Older reports
 // without this probe have no listing measurements.
-function listingStats(samples) {
+export function listingStats(samples) {
   if (!samples.every(s => Array.isArray(s.indexLists) && Array.isArray(s.liveLists))) return
   const counts = {}
   let liveAddedWithStableStorage = 0
@@ -31,7 +31,38 @@ function listingStats(samples) {
     }
     return { ms: indexLists.reduce((sum, row) => sum + row.ms, 0) }
   })
-  return { totalMs: timings(totals, 'ms'), counts, liveAddedWithStableStorage }
+  const stats = { totalMs: timings(totals, 'ms'), counts, liveAddedWithStableStorage }
+  if (samples.every(s => s.indexLists.length && s.indexLists.every(row => Number.isInteger(row.overlappingLists)))) {
+    stats.queriesWithOverlap = samples.filter(s => s.indexLists.some(row => row.overlappingLists > 0)).length
+  }
+  return stats
+}
+
+// A corrected Host may take fewer snapshots. Check the controlled change,
+// the absence of index rereads and the entire ranked page, not a retry count.
+export function verifyActivationPair({ early, late }, sessions) {
+  for (const row of [early, late]) {
+    assert.equal(row.providerCalls, 1)
+    assert.equal(row.indexEventsRead, 0)
+    assert.equal(row.indexSessionsRead, 0)
+    assert.ok(row.indexLists.length >= 2 && row.liveLists.length >= 2)
+    assert.ok(row.indexLists.every(list => list.sessions === sessions && list.extra === 0))
+    assert.ok(row.indexLists.slice(1).every(list =>
+      list.added === 0 && list.removed === 0 && list.revisionChanges === 0), 'Durable snapshot changed')
+    assert.equal(row.liveLists[0].sessions, Number(row === early))
+    assert.equal(row.liveLists.at(-1).sessions, 1)
+    assert.ok(row.liveLists.every(list => list.extra === 0 && (list.sessions === 0 || list.sessions === 1)))
+    let live = row.liveLists[0].sessions
+    for (const list of row.liveLists.slice(1)) {
+      assert.equal(list.removed, 0, 'Unexpected deactivation')
+      assert.equal(list.added, list.sessions - live, 'Unexpected activation')
+      live = list.sessions
+    }
+    assert.match(row.pageSha256, /^[a-f0-9]{64}$/)
+  }
+  assert.equal(early.activationMs, undefined)
+  assert.ok(Number.isFinite(late.activationMs) && late.activationMs >= 0)
+  assert.equal(late.pageSha256, early.pageSha256, 'Activation changed ranked sources')
 }
 
 export function summarize({ restarts, warm, browserRestarts }) {
@@ -50,10 +81,18 @@ export function summarize({ restarts, warm, browserRestarts }) {
     memoryMs: timings(restarts, 'memoryMs'),
     ...(browserRestarts && {
       firstVisibleMs: timings(browserRestarts.samples, 'clickToVisibleMs'),
+      ...(browserRestarts.samples.some(s => s.armedToClickMs !== undefined) && {
+        armedToClickMs: timings(browserRestarts.samples, 'armedToClickMs'),
+        armedToVisibleMs: timings(browserRestarts.samples.map(s => ({
+          ms: s.armedToClickMs + s.clickToVisibleMs,
+        })), 'ms'),
+      }),
       // Reports from before progressive rendering only timed the first card.
       ...(browserRestarts.samples.some(s => s.clickToPageMs !== undefined)
         ? { firstPageMs: timings(browserRestarts.samples, 'clickToPageMs') } : {}),
       browserProviderMs: timings(browserRestarts.samples, 'providerMs'),
+      ...(browserRestarts.samples.every(s => s.firstSourceMs !== undefined)
+        ? { browserFirstSourceMs: timings(browserRestarts.samples, 'firstSourceMs') } : {}),
       browserIndexLists: listingStats(browserRestarts.samples),
       browserOutsideProviderMs: outsideProvider(browserRestarts.samples),
       processToFirstVisibleMs: timings(browserRestarts.samples, 'processToVisibleMs'),
@@ -87,8 +126,13 @@ export function validate(report, enforce) {
   const ui = report.browserRestarts?.samples ?? []
   if (report.browserRestarts) {
     assert.equal(ui.length, restarts.length, 'Each API restart needs a separate browser restart')
+    const compareCards = [...ui, ...restarts].some(s => s.cardsSha256 !== undefined)
     for (const [i, s] of ui.entries()) {
       assert.equal(s.workspace, restarts[i].workspace)
+      if (compareCards) {
+        assert.match(s.cardsSha256, /^[a-f0-9]{64}$/)
+        assert.equal(s.cardsSha256, restarts[i].cardsSha256, 'Browser and API ranked sources differ')
+      }
       assert.equal(s.evidenceCount, Math.min(12, sessions / 10))
       assert.ok(s.processToVisibleMs >= s.clickToVisibleMs, 'Invalid browser timings')
       if (summary.firstPageMs || s.clickToPageMs !== undefined) {

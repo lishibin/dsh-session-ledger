@@ -51,11 +51,11 @@ await withWebProfile(async profile => {
       const begin = performance.now()
       const page = await call({ action: 'search', workspace: ids[spec.workspace], query: spec.query })
       const end = performance.now()
+      const cardsSha256 = verifyPage(page, sessions, spec)
       samples.push({
-        kind: spec.kind, workspace: spec.workspace, webMs: end - begin,
+        kind: spec.kind, workspace: spec.workspace, webMs: end - begin, cardsSha256,
         ...(samples.length ? {} : { beforeSearchMs: begin - started, processToResultMs: end - started }),
       })
-      verifyPage(page, sessions, spec)
       return page.items[0]
     }
     const first = await search({

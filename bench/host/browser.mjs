@@ -3,6 +3,102 @@ import { launchBrowser, openPanel, snapshot } from '../../scripts/web-smoke.mjs'
 import { restartQuery, terms, verifyCards, verifyPage, workspaceTitle } from './fixture.mjs'
 import { connect, withHost } from './web.mjs'
 
+// This function runs in the panel. All timestamps come from its own clock.
+function watchFirstSource(button) {
+  const [click] = performance.getEntriesByName('ledger-search')
+  const [submission] = performance.getEntriesByName('ledger-submit')
+  if (!click) {
+    // Distinguish a replaced frame from a missed pointer event. Never
+    // resubmit the form or include the query, workspace or URL in the log.
+    throw new Error('Missing click in the search frame ' + JSON.stringify({
+      armed: performance.getEntriesByName('ledger-armed').length > 0,
+      pointerDown: performance.getEntriesByName('ledger-pointer').length > 0,
+      submitted: Boolean(submission),
+      hasQuery: Boolean(document.querySelector('#query')?.value.trim()),
+      workspaceSelected: Boolean(document.querySelector('#workspace')?.value),
+    }))
+  }
+  if (!submission) {
+    throw new Error('Search click did not submit the form, input present=' +
+      Boolean(document.querySelector('#query')?.value.trim()))
+  }
+  if (!submission.detail) throw new Error('Search form changed before submit')
+  const { startTime } = click
+  const armedToClickMs = startTime - performance.getEntriesByName('ledger-armed')[0].startTime
+  const frame = window.frameElement
+  if (!frame || frame.ownerDocument !== top.document) throw new Error('Expected a same-origin Ledger panel')
+  const observe = async () => {
+    const visibility = { visibilityProperty: true, opacityProperty: true }
+    let initial
+    while (performance.now() - startTime < 30_000) {
+      await new Promise(requestAnimationFrame)
+      const first = document.querySelector('article')
+      const finished = Boolean(document.querySelector('.summary'))
+      if (initial && document.querySelector('#content .empty button')) throw new Error('Incomplete browser page')
+      if (!first || (initial && !finished)) continue
+      const bounds = frame.getBoundingClientRect()
+      let covered = !frame.checkVisibility(visibility)
+      const visible = ['.excerpt', '.ref bdi', '.open'].every(selector => {
+        const node = first.querySelector(selector)
+        if (!node?.checkVisibility(visibility)) return false
+        const rect = node.getBoundingClientRect()
+        if (!rect.height || !rect.width || rect.top < 0 || rect.bottom > innerHeight) return false
+        const x = rect.left + rect.width / 2
+        const y = rect.top + rect.height / 2
+        if (!node.contains(document.elementFromPoint(x, y))) return false
+        // Host dialogs can cover a fully laid-out panel. Hit-test both documents.
+        const hostX = bounds.left + (x + frame.clientLeft) * bounds.width / frame.offsetWidth
+        const hostY = bounds.top + (y + frame.clientTop) * bounds.height / frame.offsetHeight
+        if (top.document.elementFromPoint(hostX, hostY) !== frame) covered = true
+        return true
+      })
+      if (!visible) continue
+      const elapsed = performance.now() - startTime
+      if (covered) {
+        notify({ covered: true, remaining: 30_000 - elapsed })
+        continue
+      }
+      if (!initial) {
+        if (!finished && first.querySelector('button:not(.open)')) {
+          throw new Error('The first source must be read-only until the page finishes')
+        }
+        const id = first.querySelector('.ref bdi').textContent
+        const text = first.querySelector('.excerpt').textContent
+        const rect = first.querySelector('.open').getBoundingClientRect()
+        const point = { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 }
+        initial = { armedToClickMs, clickToVisibleMs: elapsed, id, text, point }
+        show(initial)
+      }
+      if (finished) return { ...initial, clickToPageMs: elapsed }
+    }
+    // Separate an unsubmitted form from HTTP and rendering failures. Keep
+    // launcher URLs, inputs, response bodies and source identifiers private.
+    const statuses = performance.getEntriesByType('resource')
+      .filter(r => r.startTime >= startTime && new URL(r.name).pathname === '/dsh-session-ledger/api')
+      .map(r => r.responseStatus)
+    throw new Error('No visible source on the first page ' + JSON.stringify({
+      submitted: performance.getEntriesByName('ledger-submit').length, statuses,
+      hasQuery: Boolean(document.querySelector('#query')?.value.trim()),
+      workspaceSelected: Boolean(document.querySelector('#workspace')?.value),
+      loading: Boolean(document.querySelector('#content .loading')),
+      retry: Boolean(document.querySelector('#content .empty button')),
+      articles: document.querySelectorAll('article').length,
+    }))
+  }
+  // Keep both timestamps on the frame clock while Playwright dismisses a
+  // late Host prompt. Its polling delay must not extend either measurement.
+  let notify, show
+  const obstruction = new Promise(resolve => { notify = resolve })
+  const first = new Promise(resolve => { show = resolve })
+  const completePage = observe()
+  const source = Promise.race([first, completePage])
+  button.readTiming = (complete, watch) => {
+    const value = complete ? completePage : source
+    return watch ? Promise.race([value, obstruction]) : value
+  }
+  return button.readTiming(false, true)
+}
+
 export async function firstResult(page, entry, started, { workspace, query }) {
   const panel = await openPanel(page, entry)
   const label = workspaceTitle(workspace)
@@ -28,74 +124,24 @@ export async function firstResult(page, entry, started, { workspace, query }) {
       performance.mark('ledger-submit', { detail: matches() })
     }, { once: true, capture: true })
   }, { label, query })
+  // Preserve the original direct-click path. An extra hover can move
+  // concurrent Host startup work outside the measured interval.
   await submit.click()
-  const { clickToVisibleMs, id, text, point } = await submit.evaluate(async button => {
-    const [click] = performance.getEntriesByName('ledger-search')
-    const [submission] = performance.getEntriesByName('ledger-submit')
-    if (!click) {
-      // Distinguish a replaced frame from a missed pointer event. Never
-      // resubmit the form or include the query, workspace or URL in the log.
-      throw new Error('Missing click in the search frame ' + JSON.stringify({
-        armed: performance.getEntriesByName('ledger-armed').length > 0,
-        pointerDown: performance.getEntriesByName('ledger-pointer').length > 0,
-        submitted: Boolean(submission),
-        hasQuery: Boolean(document.querySelector('#query')?.value.trim()),
-        workspaceSelected: Boolean(document.querySelector('#workspace')?.value),
-      }))
-    }
-    if (!submission) {
-      throw new Error('Search click did not submit the form, input present=' +
-        Boolean(document.querySelector('#query')?.value.trim()))
-    }
-    if (!submission.detail) throw new Error('Search form changed before submit')
-    const { startTime } = click
-    while (performance.now() - startTime < 30_000) {
-      await new Promise(requestAnimationFrame)
-      const first = document.querySelector('article')
-      if (first && ['.excerpt', '.ref bdi', '.open'].every(selector => {
-        const node = first.querySelector(selector)
-        if (!node?.checkVisibility({ visibilityProperty: true, opacityProperty: true })) return false
-        const rect = node.getBoundingClientRect()
-        return rect.height > 0 && rect.width > 0 && rect.top >= 0 && rect.bottom <= innerHeight
-      })) {
-        const elapsed = performance.now() - startTime
-        const id = first.querySelector('.ref bdi').textContent
-        const text = first.querySelector('.excerpt').textContent
-        const rect = first.querySelector('.open').getBoundingClientRect()
-        const point = { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 }
-        if (!document.querySelector('.summary') && first.querySelector('button:not(.open)')) {
-          throw new Error('The first source must be read-only until the page finishes')
-        }
-        // Keep measuring in the same frame clock while returning the first
-        // source immediately to the process timer. Never time a placeholder.
-        button.completePage = (async () => {
-          if (document.querySelector('.summary')) return elapsed
-          while (performance.now() - startTime < 30_000) {
-            await new Promise(requestAnimationFrame)
-            if (document.querySelector('.summary')) return performance.now() - startTime
-            if (document.querySelector('#content .empty button')) break
-          }
-          return null
-        })()
-        return { clickToVisibleMs: elapsed, id, text, point }
-      }
-    }
-    // Separate an unsubmitted form from HTTP and rendering failures. Keep
-    // launcher URLs, inputs, response bodies and source identifiers private.
-    const statuses = performance.getEntriesByType('resource')
-      .filter(r => r.startTime >= startTime && new URL(r.name).pathname === '/dsh-session-ledger/api')
-      .map(r => r.responseStatus)
-    throw new Error('No visible source on the first page ' + JSON.stringify({
-      submitted: performance.getEntriesByName('ledger-submit').length, statuses,
-      hasQuery: Boolean(document.querySelector('#query')?.value.trim()),
-      workspaceSelected: Boolean(document.querySelector('#workspace')?.value),
-      loading: Boolean(document.querySelector('#content .loading')),
-      retry: Boolean(document.querySelector('#content .empty button')),
-      articles: document.querySelectorAll('article').length,
-    }))
-  })
-  const sample = { workspace, clickToVisibleMs, processToVisibleMs: performance.now() - started }
-  sample.clickToPageMs = await submit.evaluate(button => button.completePage)
+  const initial = await submit.evaluate(watchFirstSource)
+  let coveredByHost = false
+  const timing = async (result, complete) => {
+    if (!result.covered) return result
+    coveredByHost = true
+    // Do not race two Playwright actions through the same dialog handler.
+    // The frame keeps measuring while this actionability check dismisses it.
+    await panel.locator('article .open').first().hover({ trial: true, timeout: Math.max(1, result.remaining) })
+    return submit.evaluate((button, full) => button.readTiming(full, false), complete)
+  }
+  const { armedToClickMs, clickToVisibleMs, id, text, point } = await timing(initial, false)
+  const processToVisibleMs = performance.now() - started
+  const final = await submit.evaluate((button, watch) => button.readTiming(true, watch), !coveredByHost)
+  const { clickToPageMs } = await timing(final, true)
+  const sample = { workspace, armedToClickMs, clickToVisibleMs, clickToPageMs, processToVisibleMs, coveredByHost }
   assert.ok(sample.clickToPageMs >= clickToVisibleMs, 'The first source must be followed by a complete page')
   assert.match(await panel.locator('.summary').innerText(), /Most relevant first|按相关度排序/)
   const first = panel.locator('article').first()
@@ -141,7 +187,7 @@ export async function browserRestarts(profile, sessions, runs, checkpoint) {
           const cards = await panel.locator('article').evaluateAll(rows => rows.map(row => ({
             id: row.querySelector('.ref bdi').textContent, text: row.querySelector('.excerpt').textContent,
           })))
-          verifyCards(cards, sessions, spec)
+          sample.cardsSha256 = verifyCards(cards, sessions, spec)
           return [sample]
         } finally {
           await page.close()
