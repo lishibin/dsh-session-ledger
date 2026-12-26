@@ -1,3 +1,4 @@
+import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import { mkdtemp, realpath, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -9,6 +10,15 @@ const dsh = process.env.DSH_BIN || 'dsh'
 
 export const seedPatch = '- insert:\n    - id: ledger-web-seed\n      name: ' +
   JSON.stringify(new URL('./web-seed.mjs', import.meta.url).href) + '\n'
+
+// Inspect what the Host resolved, including when the input is a local archive.
+export function checkUpgradeSource(spec, installed, target) {
+  assert.ok(['0.2.0', '0.2.1'].includes(installed), 'Unexpected upgrade source ' + installed)
+  if (spec.startsWith('dsh-session-ledger@')) {
+    assert.equal('dsh-session-ledger@' + installed, spec, 'Installed version differs from the requested source')
+  }
+  assert.notEqual(installed, target, 'Use a distinct target version to verify an upgrade')
+}
 
 export async function withWebProfile(run, packagePath = packageRoot) {
   const home = await realpath(await mkdtemp(join(tmpdir(), 'dsh-ledger-')))

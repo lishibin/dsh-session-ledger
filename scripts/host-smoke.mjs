@@ -4,7 +4,7 @@ import { join } from 'node:path'
 import { spawn } from 'node:child_process'
 import { pathToFileURL } from 'node:url'
 import { setTimeout as delay } from 'node:timers/promises'
-import { seedPatch, withWebProfile } from './web-profile.mjs'
+import { checkUpgradeSource, seedPatch, withWebProfile } from './web-profile.mjs'
 
 const web = process.argv.includes('--browser') ? await import('./web-smoke.mjs') : undefined
 const target = process.env.LEDGER_SMOKE_PACKAGE
@@ -141,14 +141,15 @@ export async function apply(ctx) {
 `)
   const base = `- insert:\n    - id: ledger-smoke-probe\n      name: ${JSON.stringify(pathToFileURL(probePath).href)}\n`
   await profile.patch(base + (web ? seedPatch : ''))
-  if (upgradeFrom) assert.equal(profile.version(), '0.2.0')
+  const fromVersion = upgradeFrom && profile.version()
+  const manifest = upgradeFrom && JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'))
+  if (upgradeFrom) checkUpgradeSource(upgradeFrom, fromVersion, manifest.version)
   await boot(profile, 'fresh')
   await rm(resultPath)
   if (upgradeFrom) {
     profile.add(target)
-    const manifest = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'))
     assert.equal(profile.version(), manifest.version)
-    console.log('Upgraded the same Web profile from 0.2.0 to ' + manifest.version)
+    console.log('Upgraded the same Web profile from ' + fromVersion + ' to ' + manifest.version)
   }
   if (web) await profile.patch(base + web.indexPatch)
   await boot(profile, 'restart')

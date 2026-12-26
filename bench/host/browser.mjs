@@ -27,9 +27,26 @@ function watchFirstSource(button) {
   const armedToClickMs = startTime - performance.getEntriesByName('ledger-armed')[0].startTime
   const frame = window.frameElement
   if (!frame || frame.ownerDocument !== top.document) throw new Error('Expected a same-origin Ledger panel')
+  const visibility = { visibilityProperty: true, opacityProperty: true }
+  // Use the same hit tests for timing and diagnostics. A Host obstruction
+  // can trigger a prompt handler only once the panel itself is ready.
+  const inspect = (first, selector, frameBox, frameVisible) => {
+    const node = first?.querySelector(selector)
+    if (!node) return 'missing'
+    if (!node.checkVisibility(visibility)) return 'hidden'
+    const rect = node.getBoundingClientRect()
+    if (!rect.height || !rect.width) return 'empty'
+    if (rect.top < 0 || rect.bottom > innerHeight) return 'clipped'
+    const x = rect.left + rect.width / 2
+    const y = rect.top + rect.height / 2
+    if (!node.contains(document.elementFromPoint(x, y))) return 'panel-obscured'
+    if (!frameVisible) return 'frame-hidden'
+    const hostX = frameBox.left + (x + frame.clientLeft) * frameBox.width / frame.offsetWidth
+    const hostY = frameBox.top + (y + frame.clientTop) * frameBox.height / frame.offsetHeight
+    return top.document.elementFromPoint(hostX, hostY) === frame ? 'visible' : 'host-obscured'
+  }
+  let initial
   const observe = async () => {
-    const visibility = { visibilityProperty: true, opacityProperty: true }
-    let initial
     while (performance.now() - startTime < 30_000) {
       await new Promise(requestAnimationFrame)
       const first = document.querySelector('article')
@@ -37,19 +54,13 @@ function watchFirstSource(button) {
       if (initial && document.querySelector('#content .empty button')) throw new Error('Incomplete browser page')
       if (!first || (initial && !finished)) continue
       const bounds = frame.getBoundingClientRect()
-      let covered = !frame.checkVisibility(visibility)
+      const frameVisible = frame.checkVisibility(visibility)
+      let covered = false
       const visible = ['.excerpt', '.ref bdi', '.open'].every(selector => {
-        const node = first.querySelector(selector)
-        if (!node?.checkVisibility(visibility)) return false
-        const rect = node.getBoundingClientRect()
-        if (!rect.height || !rect.width || rect.top < 0 || rect.bottom > innerHeight) return false
-        const x = rect.left + rect.width / 2
-        const y = rect.top + rect.height / 2
-        if (!node.contains(document.elementFromPoint(x, y))) return false
-        // Host dialogs can cover a fully laid-out panel. Hit-test both documents.
-        const hostX = bounds.left + (x + frame.clientLeft) * bounds.width / frame.offsetWidth
-        const hostY = bounds.top + (y + frame.clientTop) * bounds.height / frame.offsetHeight
-        if (top.document.elementFromPoint(hostX, hostY) !== frame) covered = true
+        const state = inspect(first, selector, bounds, frameVisible)
+        if (state === 'visible') return true
+        if (state !== 'host-obscured' && state !== 'frame-hidden') return false
+        covered = true
         return true
       })
       if (!visible) continue
@@ -71,19 +82,32 @@ function watchFirstSource(button) {
       }
       if (finished) return { ...initial, clickToPageMs: elapsed }
     }
-    // Separate an unsubmitted form from HTTP and rendering failures. Keep
-    // launcher URLs, inputs, response bodies and source identifiers private.
+    throw new Error(button.visibilityTimeout('observation'))
+  }
+  // Only sample the final state on timeout. Do not include panel contents,
+  // source identifiers, request bodies, or launcher URLs in failure logs.
+  button.visibilityTimeout = stage => {
     const statuses = performance.getEntriesByType('resource')
       .filter(r => r.startTime >= startTime && new URL(r.name).pathname === '/dsh-session-ledger/api')
       .map(r => r.responseStatus)
-    throw new Error('No visible source on the first page ' + JSON.stringify({
+    const first = document.querySelector('article')
+    const bounds = frame.getBoundingClientRect()
+    const frameVisible = frame.checkVisibility(visibility)
+    const state = selector => inspect(first, selector, bounds, frameVisible)
+    return 'Source visibility timed out ' + JSON.stringify({
+      stage,
       submitted: performance.getEntriesByName('ledger-submit').length, statuses,
       hasQuery: Boolean(document.querySelector('#query')?.value.trim()),
       workspaceSelected: Boolean(document.querySelector('#workspace')?.value),
       loading: Boolean(document.querySelector('#content .loading')),
       retry: Boolean(document.querySelector('#content .empty button')),
       articles: document.querySelectorAll('article').length,
-    }))
+      atTimeout: {
+        firstSeen: Boolean(initial), summary: Boolean(document.querySelector('.summary')),
+        background: document.hidden, inert: Boolean(frame.closest('[inert]')),
+        excerpt: state('.excerpt'), reference: state('.ref bdi'), open: state('.open'),
+      },
+    })
   }
   // Keep both timestamps on the frame clock while Playwright dismisses a
   // late Host prompt. Its polling delay must not extend either measurement.
@@ -134,7 +158,16 @@ export async function firstResult(page, entry, started, { workspace, query }) {
     coveredByHost = true
     // Do not race two Playwright actions through the same dialog handler.
     // The frame keeps measuring while this actionability check dismisses it.
-    await panel.locator('article .open').first().hover({ trial: true, timeout: Math.max(1, result.remaining) })
+    try {
+      await panel.locator('article .open').first().hover({ trial: true, timeout: Math.max(1, result.remaining) })
+    } catch (error) {
+      if (error.name !== 'TimeoutError') throw error
+      // A persistent overlay can time out the trial action before the frame
+      // reports its own timeout. Avoid dumping Playwright's DOM snippets.
+      const message = await submit.evaluate(button => button.visibilityTimeout('host-prompt'), undefined,
+        { timeout: 1000 }).catch(() => 'Source visibility timed out while waiting for the Host prompt')
+      throw new Error(message)
+    }
     return submit.evaluate((button, full) => button.readTiming(full, false), complete)
   }
   const { armedToClickMs, clickToVisibleMs, id, text, point } = await timing(initial, false)
