@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
 import { mkdtemp, readFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
-import { addition, history, localized, sessionId, verifyCards, verifyPage, warmQueries } from '../bench/host/fixture.mjs'
+import { addition, fixtureHash, history, localized, sessionId, verifyCards, verifyPage, warmQueries } from '../bench/host/fixture.mjs'
+import { reviewRelease } from '../bench/host/release.mjs'
 import { observe } from '../bench/host/probe.mjs'
 import { prepareActivation } from '../bench/host/activation-probe.mjs'
 import { browserPhases, listingStats, summarize, timings, validate, verifyActivationPair } from '../bench/host/report.mjs'
@@ -348,7 +350,7 @@ test('nearest-rank p95 uses the 19th observation of 20 and includes slow samples
   assert.throws(() => timings(samples, 'missing'))
 })
 
-test('M7 distinguishes startup, query latency, and unexpected scans of unchanged sessions', () => {
+function fullReport() {
   const hit = {
     providerMs: 10, evidenceMs: 20, webMs: 25, hostReadyMs: 4750, beforeSearchMs: 4975,
     processToResultMs: 5000, memoryMs: 10,
@@ -361,10 +363,51 @@ test('M7 distinguishes startup, query latency, and unexpected scans of unchanged
     sessions: 1000, events: 100000,
     build: { ...hit, indexEventsRead: 100000, fixtureReads: 100000, indexSessionsRead: 1000 },
     restarts: Array.from({ length: 20 }, (_, i) => ({ ...hit, workspace: i % 10 })),
-    warm: warmQueries().map(({ kind }) => ({ ...hit, kind, evidenceCount: { frequent: 12, rare: 1, miss: 0 }[kind] })),
+    warm: warmQueries().map(({ kind, workspace }) => ({
+      ...hit, kind, workspace, evidenceCount: { frequent: 12, rare: 1, miss: 0 }[kind],
+    })),
     append: { ...hit, kind: 'append', indexEventsRead: 101000, fixtureReads: 101000, indexSessionsRead: 1000 },
     localized: { ...hit, kind: 'localized', indexEventsRead: 2010, fixtureReads: 2010, indexSessionsRead: 10, outsideFirstTen: 0, evidenceCount: 1 },
   }
+  return { hit, report }
+}
+
+test('M7 release review binds the full browser run to the archive and recomputes the gate', async () => {
+  const { hit, report } = fullReport()
+  const hash = data => createHash('sha256').update(data).digest('hex')
+  const expected = { archive: Buffer.from('package fixture'), plugin: '0.3.0', host: '0.3.0-rc.5' }
+  for (const s of report.restarts) s.cardsSha256 = 'a'.repeat(64)
+  const samples = report.restarts.map(s => ({
+    ...s, clickToVisibleMs: 200, clickToPageMs: 250, processToVisibleMs: 5000,
+  }))
+  Object.assign(report, {
+    browser: { ...hit, eventsBeforeLaunch: 102000, clickToVisibleMs: 300, clickToPageMs: 400 },
+    browserRestarts: { build: report.build, version: 'fixture', samples },
+    workspaces: 10, persistence: 'default', hostVersion: expected.host, pluginVersion: expected.plugin,
+    packageSha256: hash(expected.archive), fixtureSha256: fixtureHash(1000),
+    patchSha256: hash(await readFile(new URL('../docs/examples/web-search.yml', import.meta.url))),
+  })
+  report.summary = summarize(report)
+  assert.equal(reviewRelease(report, expected).firstVisibleMs.p95, 200)
+  assert.throws(() => reviewRelease(report, { ...expected, archive: Buffer.from('repacked') }), /Archive differs/)
+  for (const invalid of [
+    { pluginVersion: '0.2.1' }, { hostVersion: '0.3.0-rc.4' }, { persistence: 'sqlite' },
+    { patchSha256: hash('another patch') }, { fixtureSha256: hash('another history') },
+    { sessions: 40 }, { browserRestarts: undefined }, { browser: undefined },
+    { browser: { ...report.browser, errorCode: 'aborted' } },
+    { browser: { ...report.browser, clickToPageMs: 200 } },
+    { browser: { ...report.browser, eventsBeforeLaunch: 100000 } },
+    { warm: report.warm.slice().reverse() },
+    { restarts: report.restarts.map(s => ({ ...s, kind: 'append' })) },
+    { browserRestarts: { ...report.browserRestarts, build: hit } },
+    { browserRestarts: { ...report.browserRestarts, samples: samples.slice(1) } },
+  ]) assert.throws(() => reviewRelease({ ...report, ...invalid }, expected))
+  for (const s of samples.slice(0, 2)) s.clickToVisibleMs = s.clickToPageMs = 1000
+  assert.throws(() => reviewRelease(report, expected), /visible source p95/)
+})
+
+test('M7 distinguishes startup, query latency, and unexpected scans of unchanged sessions', () => {
+  const { hit, report } = fullReport()
   report.summary = summarize(report)
   validate(report, true)
   assert.equal(report.summary.firstOutsideProviderMs.p95, 10)
