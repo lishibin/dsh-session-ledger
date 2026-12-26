@@ -139,6 +139,7 @@ await withWebProfile(async profile => {
     assert.equal(report.browserRestarts.samples.length, runs)
     report.summary = summarize(report)
     console.log('First visible source (ms)', report.summary.firstVisibleMs)
+    console.log('Browser phases', report.summary.browserPhases)
     await save()
   }
   validate(report, values.enforce)

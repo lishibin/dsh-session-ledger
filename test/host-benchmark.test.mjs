@@ -6,7 +6,32 @@ import { test } from 'node:test'
 import { addition, history, localized, sessionId, verifyCards, verifyPage, warmQueries } from '../bench/host/fixture.mjs'
 import { observe } from '../bench/host/probe.mjs'
 import { prepareActivation } from '../bench/host/activation-probe.mjs'
-import { listingStats, summarize, timings, validate, verifyActivationPair } from '../bench/host/report.mjs'
+import { browserPhases, listingStats, summarize, timings, validate, verifyActivationPair } from '../bench/host/report.mjs'
+
+test('M7 computes browser phases per restart, keeping ambiguous responses and old reports distinct', () => {
+  const row = (responseStartMs, panelReadyMs, clickToVisibleMs) => ({
+    submitMs: 1, responseStartMs, panelReadyMs, clickToVisibleMs,
+    coveredByHost: true, obscuredFrames: Number(clickToVisibleMs > panelReadyMs),
+  })
+  const fast = row(100, 300, 300)
+  const unknown = row(null, 1000, 1000)
+  const samples = [fast, row(1000, 1010, 1050), row(980, 1000, 1000), row(800, 900, 1000), unknown]
+  const phases = browserPhases(samples)
+  assert.deepEqual(phases.crossed, { response: 1, panel: 1, afterPanel: 1, unknownResponse: 1, underTarget: 1 })
+  assert.equal(phases.panelReadyMs.samples, 5)
+  assert.equal(phases.responseStartMs.samples, 4)
+  assert.equal(phases.missingResponseTiming, 1)
+  assert.equal(phases.responseToPanelMs.p95, 200)
+  assert.equal(phases.panelToVisibleMs.p95, 100)
+  assert.equal(phases.obscuredBeforeFirst, 2)
+  assert.equal(browserPhases([unknown]).responseToPanelMs, undefined)
+  assert.equal(browserPhases([{ clickToVisibleMs: 200 }]), undefined)
+  for (const bad of [
+    {}, row(0, 100, 100), row(110, 100, 120), row(100, 120, 110),
+    { ...fast, submitMs: -1 }, { ...fast, responseStartMs: undefined },
+    { ...fast, obscuredFrames: 1 }, { ...row(10, 20, 30), coveredByHost: false },
+  ]) assert.throws(() => browserPhases([fast, bad]))
+})
 
 test('browser checks reject missing, duplicate or stale cards beyond the first result', () => {
   const make = n => ({ id: sessionId(n), text: 'Review the deployment policy for ' + sessionId(n) + '-1.' })

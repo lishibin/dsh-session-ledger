@@ -27,6 +27,11 @@ function watchFirstSource(button) {
   const armedToClickMs = startTime - performance.getEntriesByName('ledger-armed')[0].startTime
   const frame = window.frameElement
   if (!frame || frame.ownerDocument !== top.document) throw new Error('Expected a same-origin Ledger panel')
+  const requests = () => performance.getEntriesByType('resource').filter(entry => {
+    if (entry.initiatorType !== 'fetch' || entry.startTime < submission.startTime) return false
+    const url = new URL(entry.name)
+    return url.origin === location.origin && url.pathname === '/dsh-session-ledger/api'
+  })
   const visibility = { visibilityProperty: true, opacityProperty: true }
   // Use the same hit tests for timing and diagnostics. A Host obstruction
   // can trigger a prompt handler only once the panel itself is ready.
@@ -45,7 +50,8 @@ function watchFirstSource(button) {
     const hostY = frameBox.top + (y + frame.clientTop) * frameBox.height / frame.offsetHeight
     return top.document.elementFromPoint(hostX, hostY) === frame ? 'visible' : 'host-obscured'
   }
-  let initial
+  let initial, panelReadyMs
+  let obscuredFrames = 0
   const observe = async () => {
     while (performance.now() - startTime < 30_000) {
       await new Promise(requestAnimationFrame)
@@ -65,6 +71,11 @@ function watchFirstSource(button) {
       })
       if (!visible) continue
       const elapsed = performance.now() - startTime
+      // A prompt covering only the completed page must not delay the first card.
+      if (!initial) {
+        panelReadyMs ??= elapsed
+        if (covered) obscuredFrames++
+      }
       if (covered) {
         notify({ covered: true, remaining: 30_000 - elapsed })
         continue
@@ -77,19 +88,27 @@ function watchFirstSource(button) {
         const text = first.querySelector('.excerpt').textContent
         const rect = first.querySelector('.open').getBoundingClientRect()
         const point = { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 }
-        initial = { armedToClickMs, clickToVisibleMs: elapsed, id, text, point }
+        initial = { armedToClickMs, clickToVisibleMs: elapsed, panelReadyMs, obscuredFrames, id, text, point }
         show(initial)
       }
-      if (finished) return { ...initial, clickToPageMs: elapsed }
+      if (finished) {
+        // Resource Timing entries become available after the stream closes.
+        // Both visibility milestones are fixed before inspecting them.
+        const entries = requests()
+        const response = entries.length === 1 ? entries[0].responseStart : 0
+        return {
+          ...initial, clickToPageMs: elapsed, submitMs: submission.startTime - startTime,
+          responseStartMs: response > 0 && response >= submission.startTime && response - startTime <= panelReadyMs
+            ? response - startTime : null,
+        }
+      }
     }
     throw new Error(button.visibilityTimeout('observation'))
   }
   // Only sample the final state on timeout. Do not include panel contents,
   // source identifiers, request bodies, or launcher URLs in failure logs.
   button.visibilityTimeout = stage => {
-    const statuses = performance.getEntriesByType('resource')
-      .filter(r => r.startTime >= startTime && new URL(r.name).pathname === '/dsh-session-ledger/api')
-      .map(r => r.responseStatus)
+    const statuses = requests().map(r => r.responseStatus)
     const first = document.querySelector('article')
     const bounds = frame.getBoundingClientRect()
     const frameVisible = frame.checkVisibility(visibility)
@@ -170,11 +189,14 @@ export async function firstResult(page, entry, started, { workspace, query }) {
     }
     return submit.evaluate((button, full) => button.readTiming(full, false), complete)
   }
-  const { armedToClickMs, clickToVisibleMs, id, text, point } = await timing(initial, false)
+  const { armedToClickMs, clickToVisibleMs, panelReadyMs, obscuredFrames, id, text, point } = await timing(initial, false)
   const processToVisibleMs = performance.now() - started
   const final = await submit.evaluate((button, watch) => button.readTiming(true, watch), !coveredByHost)
-  const { clickToPageMs } = await timing(final, true)
-  const sample = { workspace, armedToClickMs, clickToVisibleMs, clickToPageMs, processToVisibleMs, coveredByHost }
+  const { clickToPageMs, submitMs, responseStartMs } = await timing(final, true)
+  const sample = {
+    workspace, armedToClickMs, submitMs, responseStartMs, panelReadyMs, obscuredFrames,
+    clickToVisibleMs, clickToPageMs, processToVisibleMs, coveredByHost,
+  }
   assert.ok(sample.clickToPageMs >= clickToVisibleMs, 'The first source must be followed by a complete page')
   assert.match(await panel.locator('.summary').innerText(), /Most relevant first|按相关度排序/)
   const first = panel.locator('article').first()

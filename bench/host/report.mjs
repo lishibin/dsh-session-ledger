@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict'
 
+const visibleTargetMs = 1000
+
 // Nearest-rank percentiles over independent queries. Never add percentiles
 // of separate stages to estimate an end-to-end time.
 export function timings(samples, field) {
@@ -13,6 +15,45 @@ export function timings(samples, field) {
 // per sample before ranking, since the slowest stages need not coincide.
 function outsideProvider(samples) {
   return timings(samples.map(s => ({ ms: s.evidenceMs - s.providerMs })), 'ms')
+}
+
+// All milestones use the panel clock. Never subtract provider timings here.
+// Older reports have no phase data. Missing/ambiguous response timing must
+// not drop a sample from the visible-source gate or count as a fast response.
+export function browserPhases(samples) {
+  if (!samples.some(s => 'panelReadyMs' in s || 'responseStartMs' in s || 'obscuredFrames' in s)) return
+  const response = []
+  const crossed = { response: 0, panel: 0, unknownResponse: 0, afterPanel: 0, underTarget: 0 }
+  for (const s of samples) {
+    const { submitMs, responseStartMs, panelReadyMs, clickToVisibleMs, obscuredFrames } = s
+    assert.ok([submitMs, panelReadyMs, clickToVisibleMs].every(Number.isFinite)
+      && submitMs >= 0 && submitMs <= panelReadyMs && panelReadyMs <= clickToVisibleMs, 'Invalid panel timing')
+    assert.ok(Number.isSafeInteger(obscuredFrames) && obscuredFrames >= 0
+      && (obscuredFrames > 0) === (panelReadyMs < clickToVisibleMs)
+      && (!obscuredFrames || s.coveredByHost === true), 'Invalid first-source obstruction')
+    if (responseStartMs !== null) {
+      assert.ok(Number.isFinite(responseStartMs) && responseStartMs >= submitMs
+        && responseStartMs <= panelReadyMs, 'Invalid response timing')
+      response.push({ responseStartMs, responseToPanelMs: panelReadyMs - responseStartMs })
+    }
+    if (clickToVisibleMs < visibleTargetMs) crossed.underTarget++
+    else if (panelReadyMs < visibleTargetMs) crossed.afterPanel++
+    else if (responseStartMs === null) crossed.unknownResponse++
+    else if (responseStartMs >= visibleTargetMs) crossed.response++
+    else crossed.panel++
+  }
+  return {
+    submitMs: timings(samples, 'submitMs'),
+    missingResponseTiming: samples.length - response.length,
+    ...(response.length > 0 && {
+      responseStartMs: timings(response, 'responseStartMs'),
+      responseToPanelMs: timings(response, 'responseToPanelMs'),
+    }),
+    panelReadyMs: timings(samples, 'panelReadyMs'),
+    panelToVisibleMs: timings(samples.map(s => ({ ms: s.clickToVisibleMs - s.panelReadyMs })), 'ms'),
+    obscuredBeforeFirst: samples.filter(s => s.obscuredFrames > 0).length,
+    crossed,
+  }
 }
 
 // A provider may enumerate the same store several times. Sum successful
@@ -81,6 +122,7 @@ export function summarize({ restarts, warm, browserRestarts }) {
     memoryMs: timings(restarts, 'memoryMs'),
     ...(browserRestarts && {
       firstVisibleMs: timings(browserRestarts.samples, 'clickToVisibleMs'),
+      browserPhases: browserPhases(browserRestarts.samples),
       ...(browserRestarts.samples.some(s => s.armedToClickMs !== undefined) && {
         armedToClickMs: timings(browserRestarts.samples, 'armedToClickMs'),
         armedToVisibleMs: timings(browserRestarts.samples.map(s => ({
@@ -173,6 +215,6 @@ export function validate(report, enforce) {
     assert.ok(summary.firstWebMs.p95 < 1000, 'First Web query p95 exceeded target')
     assert.ok(summary.firstEvidenceMs.p95 < 1000, 'First evidence p95 exceeded target')
     assert.ok(summary.memoryMs.p95 < 100, 'Memory retrieval p95 exceeded target')
-    if (report.browserRestarts) assert.ok(summary.firstVisibleMs.p95 < 1000, 'First visible source p95 exceeded target')
+    if (report.browserRestarts) assert.ok(summary.firstVisibleMs.p95 < visibleTargetMs, 'First visible source p95 exceeded target')
   }
 }
