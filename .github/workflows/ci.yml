@@ -55,7 +55,11 @@ jobs:
           fi
           echo "DSH_PLAYWRIGHT_PATH=$DSH_PLAYWRIGHT_PATH" >> "$GITHUB_ENV"
           echo "DSH_CHROME_PATH=${DSH_CHROME_PATH:-}" >> "$GITHUB_ENV"
-          npm run smoke:web
+          if [ "${{ matrix.dsh }}" = "0.3.0-rc.5" ]; then
+            npm run smoke:web -- --restore
+          else
+            npm run smoke:web
+          fi
           if [ "${{ matrix.dsh }}" = "0.2.2-rc.5" ]; then
             LEDGER_UPGRADE_FROM=dsh-session-ledger@0.2.0 npm run smoke:web
           fi
