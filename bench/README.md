@@ -44,6 +44,23 @@
 
 首条可见时记录会话编号和原文，整页完成后再次核对首条，并逐条验证工作区、会话和摘录。重启测试还检查提前显示的卡片只允许打开原会话，整页完成后原来的点击位置仍能打开该会话。临时摘录后的错误、结果缺失或重复都会使实验失败。在这两项固定数据实验中，没有并发遗忘操作。首屏一秒门槛和接口整页一秒门槛都保持不变。
 
+#### 定位首次搜索在哪一步超过一秒
+
+在 `--browser` 报告的 `summary.browserPhases` 查看分段统计。每个时间点均从同一次点击起算，使用面板的浏览器时钟。
+
+| 字段 | 观察到的事件 |
+| --- | --- |
+| `submitMs` | 搜索表单提交 |
+| `responseStartMs` | 浏览器开始收到响应，可能只有响应头 |
+| `panelReadyMs` | 首次在面板内部同时检测到原文、来源编号和打开按钮 |
+| `clickToVisibleMs` | 上述三项同时可见且没有宿主遮挡。汇总仍为 `summary.firstVisibleMs`，用于发布验收 |
+
+`crossed` 将每次重启只计入一组。按首次达到 1,000 毫秒的时间点分为 `response`、`panel` 和 `afterPanel`，达标归入 `underTarget`。提交后若没有唯一的同源搜索请求计时，或计时无效，样本中 `responseStartMs` 为 `null`，计入 `missingResponseTiming`。这时若面板就绪已经超标，归入 `unknownResponse`。所有样本仍参与首屏 P95。
+
+整页完成后才读取 Resource Timing，不保存请求地址或正文。`responseToPanelMs` 和 `panelToVisibleMs` 都先逐次求差再计算分位数，前者只统计有响应计时的样本。后者包括等待下一帧、调度和宿主提示处理时间。`obscuredFrames` 只统计首条可见前面板已就绪但宿主遮挡或隐藏的帧数，`obscuredBeforeFirst` 按重启次数汇总。仅在整页完成时出现的遮挡不会计入这两项。旧报告没有分段统计。
+
+按浏览器测试说明设置 `DSH_PLAYWRIGHT_PATH` 后，运行 `node --test test/host-browser.test.mjs test/web-search-browser.test.mjs`。后一个测试加载插件面板源码，控制首条和末行的到达顺序，验证取消、断流重试、切换工作区和重新搜索。它不参与性能统计。
+
 指定 `--browser` 后，报告从接口阶段结束时就包含 `browserRestarts.samples`。每次浏览器重启结束后，在下一次启动之前保存已有样本。中途失败时，汇总和验收都会拒绝空组或缺少轮次的报告。若未捕获到点击，错误中会记录监听器是否就绪、按钮是否收到按下事件、表单是否提交以及查询框和工作区是否有值。不会自动补点或记录输入内容。
 
 遇到 `Source visibility timed out` 时，先看 `stage`。页面等待超时为 `observation`，Playwright 等待宿主弹窗消失超时为 `host-prompt`。两者都用原来的 30 秒观察窗口。错误中的 `atTimeout` 单独记录首条是否曾经可见、整页是否完成、页面是否处于后台，以及框架或其祖先是否标有 `inert`。

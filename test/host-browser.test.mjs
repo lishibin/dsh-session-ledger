@@ -29,13 +29,16 @@ const panelControls = `
       <button class="open">Open</button>
     </article>`
 
-function panel(progressive) {
+function panel(progressive, requests = 0) {
   return panelControls + `<script>
       document.querySelector('form').onsubmit = async event => {
         event.preventDefault()
         parent.searches++
         // Start both cases at the same point relative to the observer.
         while (!event.submitter.readTiming) await new Promise(requestAnimationFrame)
+        for (let i = 0; i < ${requests}; i++) {
+          await (await fetch('/dsh-session-ledger/api?private-query=' + i, { method: 'POST' })).text()
+        }
         const card = document.querySelector('article')
         if (${progressive}) {
           card.hidden = false
@@ -71,10 +74,40 @@ test('M7 only times unobstructed results after one submit', { skip: !browserConf
       assert.ok(sample.armedToClickMs >= 0)
       assert.equal(sample.coveredByHost, true)
       assert.ok(dismissed > 0 && sample.clickToPageMs >= dismissed)
-      if (progressive) assert.ok(sample.clickToVisibleMs < dismissed)
-      else assert.equal(sample.clickToPageMs, sample.clickToVisibleMs)
+      assert.equal(sample.responseStartMs, null)
+      assert.ok(sample.submitMs >= 0 && sample.submitMs <= sample.panelReadyMs)
+      if (progressive) {
+        assert.ok(sample.clickToVisibleMs < dismissed)
+        assert.equal(sample.obscuredFrames, 0)
+        assert.equal(sample.panelReadyMs, sample.clickToVisibleMs)
+      } else {
+        assert.ok(sample.obscuredFrames > 0)
+        assert.ok(sample.panelReadyMs < sample.clickToVisibleMs)
+        assert.equal(sample.clickToPageMs, sample.clickToVisibleMs)
+      }
     })
   }
+  for (const count of [1, 2]) await t.test('resource timing for ' + count + ' API request(s)', async t => {
+    const page = await browser.newPage()
+    t.after(() => page.close())
+    page.setDefaultTimeout(5000)
+    let seen = 0
+    await page.route('http://ledger.test/**', route => {
+      const path = new URL(route.request().url()).pathname
+      if (path === '/dsh-session-ledger/api') {
+        seen++
+        return route.fulfill({ body: 'private-response' })
+      }
+      return route.fulfill({ contentType: 'text/html', body: path === '/panel' ? panel(false, count) : host })
+    })
+    const { sample } = await firstResult(page, 'http://ledger.test/', performance.now(), restartQuery(0))
+    assert.equal(seen, count)
+    assert.doesNotMatch(JSON.stringify(sample), /ledger\.test|private-|session-00000|deployment/)
+    if (count === 1) {
+      assert.ok(Number.isFinite(sample.responseStartMs))
+      assert.ok(sample.submitMs <= sample.responseStartMs && sample.responseStartMs <= sample.panelReadyMs)
+    } else assert.equal(sample.responseStartMs, null)
+  })
 })
 
 // The clock jumps only in these synthetic pages. This exercises the

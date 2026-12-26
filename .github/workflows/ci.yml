@@ -77,7 +77,7 @@ jobs:
       - name: Check persistent search and source recovery across Host restarts
         if: matrix.dsh == '0.3.0-rc.3' || matrix.dsh == '0.3.0-rc.4' || matrix.dsh == '0.3.0-rc.5'
         run: |
-          node --test test/host-browser.test.mjs
+          node --test test/host-browser.test.mjs test/web-search-browser.test.mjs
           npm run bench:m7 -- --smoke --browser
           npm run bench:m7:activation -- --smoke
         timeout-minutes: 8
